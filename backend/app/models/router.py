@@ -1,24 +1,28 @@
-"""Single entry point for every LLM call in Edumind.
-
-Feature code never imports fastapi_poe directly — it declares *what* it is doing
-(a Task), and this module decides which Poe bot pays for it. This is the
-cost-control choke point: change a route here, the whole app follows.
-"""
+"""Single entry point for every Gemini call in Edumind."""
 
 from __future__ import annotations
 
+import asyncio
 import enum
+import mimetypes
 from collections.abc import AsyncIterator
+from pathlib import Path
 
-import fastapi_poe as fp
+import httpx
+from google import genai
+from google.genai import errors, types
 
 from app.config import settings
+from app.schemas import GeneratedDiagramData, TeachingPlan
 
 
 class Task(str, enum.Enum):
     classify_intent = "classify_intent"    # cheap — every turn
     grade_answer = "grade_answer"          # needs judgment
-    teach_concept = "teach_concept"        # main pedagogy + simulation codegen
+    teach_concept = "teach_concept"
+    plan_teaching = "plan_teaching"
+    generate_diagram = "generate_diagram"
+    generate_simulation = "generate_simulation"
     generate_quiz = "generate_quiz"        # structured output, cheap
     diagram_segment = "diagram_segment"    # vision, once per image — cached forever
     twin_summarize = "twin_summarize"      # batched, once per session end
@@ -27,76 +31,78 @@ class Task(str, enum.Enum):
     classify_visual = "classify_visual"    # cheap — does this concept need a visual?
 
 
-# NOTE: spec called for Claude-Sonnet-5 (mid-tier) and GPT-5.6-Sol (vision),
-# but both reject Poe API access ("This bot does not support API access",
-# verified 2026-07-16 via probe_bots.py). Nearest working equivalents are
-# substituted; revert these two lines when Poe enables them.
-ROUTES: dict[Task, str] = {
-    Task.classify_intent: "GPT-5-mini",
-    Task.grade_answer: "Claude-Sonnet-4.5",
-    Task.teach_concept: "Claude-Sonnet-4.5",
-    Task.generate_quiz: "GPT-5-mini",
-    Task.diagram_segment: "Gemini-2.5-Flash",
-    Task.twin_summarize: "Claude-Sonnet-4.5",
-    Task.track_misconception: "GPT-5-mini",
-    Task.onboard_dynamic: "Claude-Sonnet-4.5",
-    Task.classify_visual: "GPT-5-mini",
-}
+ROUTES: dict[Task, str] = {task: settings.gemini_model for task in Task}
 
 
-def _to_protocol_messages(messages: list[dict]) -> list[fp.ProtocolMessage]:
-    """messages: [{"role": "system"|"user"|"bot", "content": str, "attachments": [...]?}]"""
-    out = []
+def _to_gemini_contents(
+    messages: list[dict],
+) -> tuple[list[types.Content], str | None]:
+    contents = []
+    system_instructions = []
     for m in messages:
-        out.append(
-            fp.ProtocolMessage(
-                role=m["role"],
-                content=m["content"],
-                attachments=m.get("attachments") or [],
-            )
+        role = m["role"]
+        if role == "system":
+            system_instructions.append(m["content"])
+            continue
+        parts = [types.Part.from_text(text=m["content"])]
+        parts.extend(m.get("parts") or [])
+        contents.append(
+            types.Content(role="model" if role == "bot" else role, parts=parts)
         )
-    return out
+    system_instruction = "\n\n".join(system_instructions) or None
+    return contents, system_instruction
 
 
 def _require_key() -> str:
-    if not settings.poe_api_key:
+    if not settings.gemini_api_key:
         raise RuntimeError(
-            "POE_API_KEY is not set. Copy backend/.env.example to backend/.env "
-            "and add your Poe API key."
+            "GEMINI_API_KEY is not set. Add your Gemini API key to backend/.env."
         )
-    return settings.poe_api_key
+    return settings.gemini_api_key
 
 
 async def stream_model(task: Task, messages: list[dict]) -> AsyncIterator[dict]:
-    """Stream response events for the bot mapped to `task`.
-
-    Yields {"text": str, "replace": bool}. `replace: True` means the bot
-    replaced everything streamed so far (Poe's is_replace_response — e.g.
-    reasoning bots stream "Thinking..." then swap in the real answer).
-    Consumers must reset their accumulated text on replace."""
-    bot = ROUTES[task]
-    api_key = _require_key()
-    async for partial in fp.get_bot_response(
-        messages=_to_protocol_messages(messages),
-        bot_name=bot,
-        api_key=api_key,
-    ):
-        if getattr(partial, "is_suggested_reply", False):
-            continue
-        replace = bool(getattr(partial, "is_replace_response", False))
-        if partial.text or replace:
-            yield {"text": partial.text or "", "replace": replace}
+    """Stream response text from the Gemini model mapped to `task`."""
+    contents, system_instruction = _to_gemini_contents(messages)
+    config = types.GenerateContentConfig(system_instruction=system_instruction)
+    if task is Task.generate_diagram:
+        config.response_mime_type = "application/json"
+        config.response_json_schema = GeneratedDiagramData.model_json_schema()
+    if task is Task.plan_teaching:
+        config.response_mime_type = "application/json"
+        config.response_json_schema = TeachingPlan.model_json_schema()
+    if task is Task.generate_simulation:
+        config.max_output_tokens = 4200
+    client = genai.Client(api_key=_require_key())
+    try:
+        responses = await client.aio.models.generate_content_stream(
+            model=ROUTES[task],
+            contents=contents,
+            config=config,
+        )
+        async for response in responses:
+            if response.text:
+                yield {"text": response.text, "replace": False}
+    finally:
+        await client.aio.aclose()
 
 
 async def call_model(task: Task, messages: list[dict]) -> str:
-    """Non-streaming convenience: collect the full response (replace-aware)."""
-    chunks: list[str] = []
-    async for ev in stream_model(task, messages):
-        if ev["replace"]:
-            chunks = [ev["text"]]
-        else:
-            chunks.append(ev["text"])
-    return "".join(chunks)
+    """Collect a response before returning it, retrying a transient provider failure once."""
+    for attempt in range(2):
+        chunks: list[str] = []
+        try:
+            async for event in stream_model(task, messages):
+                if event["replace"]:
+                    chunks = [event["text"]]
+                else:
+                    chunks.append(event["text"])
+            return "".join(chunks)
+        except errors.ServerError as exc:
+            if attempt == 1 or exc.code not in (500, 502, 503, 504):
+                raise
+            await asyncio.sleep(0.8)
+    raise RuntimeError("The model response could not be collected.")
 
 
 async def call_model_vision(
@@ -105,20 +111,34 @@ async def call_model_vision(
     *,
     image_path: str | None = None,
     image_url: str | None = None,
+    image_bytes: bytes | None = None,
+    mime_type: str | None = None,
 ) -> str:
-    """Vision call: uploads the image as a Poe attachment, then queries the
-    bot mapped to `task`. Callers are responsible for caching — vision calls
-    are the expensive path and must never repeat for the same image+question."""
-    api_key = _require_key()
-    if image_path:
-        with open(image_path, "rb") as f:
-            attachment = await fp.upload_file(file=f, api_key=api_key)
+    """Send an image with a prompt; callers cache these expensive requests."""
+    if image_bytes is not None:
+        if mime_type is None:
+            raise ValueError("A MIME type is required with image bytes.")
+    elif image_path:
+        image_bytes = Path(image_path).read_bytes()
     elif image_url:
-        attachment = await fp.upload_file(file_url=image_url, api_key=api_key)
+        async with httpx.AsyncClient() as client:
+            response = await client.get(image_url)
+            response.raise_for_status()
+        image_bytes = response.content
     else:
-        raise ValueError("call_model_vision needs image_path or image_url")
+        raise ValueError("Supply an image path, URL, or bytes.")
 
+    image_source = image_path or image_url or ""
+    mime_type = mime_type or mimetypes.guess_type(image_source)[0] or "image/jpeg"
     return await call_model(
         task,
-        [{"role": "user", "content": prompt, "attachments": [attachment]}],
+        [
+            {
+                "role": "user",
+                "content": prompt,
+                "parts": [
+                    types.Part.from_bytes(data=image_bytes, mime_type=mime_type)
+                ],
+            }
+        ],
     )

@@ -3,11 +3,13 @@
 import { AnimatePresence, motion } from "framer-motion";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
+import CourseMaterials from "@/components/CourseMaterials";
 import { completeOnboarding, getQuestions, listSubjects } from "@/lib/api";
 import { loadUser, saveSubject } from "@/lib/session";
 import type { OnboardingQuestion } from "@/lib/types";
 
 const LEARNING_STYLES = [
+  "Adapt to the topic",
   "Intuition first, math later",
   "Theory first, examples after",
   "Real-world examples and analogies",
@@ -15,7 +17,8 @@ const LEARNING_STYLES = [
 ];
 const TIME_OPTIONS = ["<30 min/day", "30-60 min/day", "1-2 hrs/day", "2+ hrs/day"];
 
-type Step = "subject" | "questions" | "profile" | "seeding";
+const STEPS = ["subject", "material", "questions", "profile", "seeding"] as const;
+type Step = typeof STEPS[number];
 
 export default function OnboardingPage() {
   const router = useRouter();
@@ -25,33 +28,50 @@ export default function OnboardingPage() {
   const [customSubject, setCustomSubject] = useState("");
   const [questions, setQuestions] = useState<OnboardingQuestion[]>([]);
   const [answers, setAnswers] = useState<Record<string, string | string[]>>({});
+  const [userId, setUserId] = useState<number | null>(null);
+  const [showMaterial, setShowMaterial] = useState(false);
+  const [documentIds, setDocumentIds] = useState<number[]>([]);
   const [style, setStyle] = useState(LEARNING_STYLES[0]);
   const [time, setTime] = useState(TIME_OPTIONS[1]);
   const [goal, setGoal] = useState("");
+  const [background, setBackground] = useState("");
   const [loadingQuestions, setLoadingQuestions] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!loadUser()) {
+    const user = loadUser();
+    if (!user) {
       router.replace("/");
       return;
     }
+    setUserId(user.id);
     listSubjects().then((r) => setSubjects(r.subjects)).catch(() => setSubjects([]));
   }, [router]);
 
-  async function pickSubject(chosen: string) {
+  function pickSubject(chosen: string) {
     setSubject(chosen);
+    setAnswers({});
+    setQuestions([]);
+    setBackground("");
+    setDocumentIds([]);
+    setShowMaterial(false);
+    setError(null);
+    setStep("material");
+  }
+
+  async function continueWithoutMaterials() {
+    setDocumentIds([]);
     setLoadingQuestions(true);
     setError(null);
     setStep("questions");
     try {
       // Library subject → instant. Unknown subject → the Dynamic Onboarding
       // Agent generates (and persists) its template — one model call, ever.
-      const r = await getQuestions(chosen);
+      const r = await getQuestions(subject);
       setQuestions(r.questions);
     } catch (err) {
       setError((err as Error).message);
-      setStep("subject");
+      setStep("material");
     } finally {
       setLoadingQuestions(false);
     }
@@ -73,7 +93,8 @@ export default function OnboardingPage() {
       await completeOnboarding({
         user_id: user.id,
         subject,
-        answers,
+        answers: { ...answers, ...(background.trim() ? { starting_point: background.trim() } : {}) },
+        document_ids: documentIds,
         goals: { main_goal: goal },
         time_constraints: { daily: time },
         learning_prefs: { style },
@@ -99,7 +120,7 @@ export default function OnboardingPage() {
             Onboarding
           </div>
           <div style={{ display: "flex", gap: 6, marginTop: 12 }}>
-            {(["subject", "questions", "profile"] as Step[]).map((s, i) => (
+            {STEPS.slice(0, -1).map((s, i) => (
               <div
                 key={s}
                 style={{
@@ -107,7 +128,7 @@ export default function OnboardingPage() {
                   flex: 1,
                   borderRadius: 2,
                   background:
-                    ["subject", "questions", "profile", "seeding"].indexOf(step) >= i
+                    STEPS.indexOf(step) >= i
                       ? "var(--accent)"
                       : "var(--surface-3)",
                   transition: "background 300ms ease",
@@ -150,6 +171,7 @@ export default function OnboardingPage() {
                   className="input"
                   placeholder="Anything else — “Music Theory”, “Organic Chemistry”, “Linear Algebra”…"
                   value={customSubject}
+                  maxLength={120}
                   onChange={(e) => setCustomSubject(e.target.value)}
                   onKeyDown={(e) => e.key === "Enter" && customSubject.trim() && pickSubject(customSubject.trim())}
                 />
@@ -162,6 +184,37 @@ export default function OnboardingPage() {
                 </button>
               </div>
               {error && <p style={{ color: "var(--critical)", fontSize: 13 }}>{error}</p>}
+            </motion.section>
+          )}
+
+          {step === "material" && (
+            <motion.section key="material" initial={{ opacity: 0, x: 24 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: -24 }}>
+              <h1 style={{ fontSize: 24, fontWeight: 650 }}>Do you have course material for {subject}?</h1>
+              <p style={{ color: "var(--ink-2)" }}>
+                Edumind can read your notes or slides first and use their topics to build your knowledge map.
+              </p>
+              {showMaterial && userId !== null && (
+                <div className="card" style={{ padding: 18, margin: "14px 0" }}>
+                  <CourseMaterials
+                    userId={userId}
+                    subject={subject}
+                    initialSelection={documentIds}
+                    onContinue={(ids) => {
+                      setDocumentIds(ids);
+                      setAnswers({});
+                      setStep("profile");
+                    }}
+                  />
+                </div>
+              )}
+              {error && <p role="alert" style={{ color: "var(--critical)", fontSize: 13 }}>{error}</p>}
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 20 }}>
+                <button className="btn btn-ghost" onClick={() => setStep("subject")}>← Back</button>
+                {!showMaterial && (
+                  <button className="btn btn-primary" onClick={() => setShowMaterial(true)}>Add course material</button>
+                )}
+                <button className="btn" onClick={continueWithoutMaterials}>Continue without files</button>
+              </div>
             </motion.section>
           )}
 
@@ -184,6 +237,10 @@ export default function OnboardingPage() {
                   {questions.map((q) => (
                     <div key={q.key} className="card" style={{ padding: 18, marginTop: 14 }}>
                       <div style={{ fontWeight: 600, marginBottom: 10 }}>{q.text}</div>
+                      {q.type === "free_text" ? (
+                        <input className="input" aria-label={q.text} value={String(answers[q.key] ?? "")}
+                          onChange={(event) => setAnswers((previous) => ({ ...previous, [q.key]: event.target.value }))} />
+                      ) : (
                       <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
                         {q.options.map((opt) => {
                           const selected =
@@ -213,10 +270,11 @@ export default function OnboardingPage() {
                           );
                         })}
                       </div>
+                      )}
                     </div>
                   ))}
                   <div style={{ display: "flex", justifyContent: "space-between", marginTop: 20 }}>
-                    <button className="btn btn-ghost" onClick={() => setStep("subject")}>← Back</button>
+                    <button className="btn btn-ghost" onClick={() => setStep("material")}>← Back</button>
                     <button className="btn btn-primary" disabled={!answeredAll} onClick={() => setStep("profile")}>
                       Continue
                     </button>
@@ -262,9 +320,16 @@ export default function OnboardingPage() {
                 <input className="input" placeholder="e.g. crack my OS end-sem, understand recursion deeply…"
                   value={goal} onChange={(e) => setGoal(e.target.value)} />
               </div>
+              <div className="card" style={{ padding: 18, marginTop: 14 }}>
+                <label htmlFor="starting-point" style={{ display: "block", fontWeight: 600, marginBottom: 10 }}>
+                  What do you already know about {subject}?
+                </label>
+                <input id="starting-point" className="input" value={background} onChange={(e) => setBackground(e.target.value)}
+                  placeholder="Optional. For example, I know vectors but have never studied attention." maxLength={500} />
+              </div>
               {error && <p style={{ color: "var(--critical)", fontSize: 13 }}>{error}</p>}
               <div style={{ display: "flex", justifyContent: "space-between", marginTop: 20 }}>
-                <button className="btn btn-ghost" onClick={() => setStep("questions")}>← Back</button>
+                <button className="btn btn-ghost" onClick={() => setStep(documentIds.length ? "material" : "questions")}>← Back</button>
                 <button className="btn btn-primary" onClick={finish}>Build my knowledge canvas →</button>
               </div>
             </motion.section>
@@ -278,8 +343,8 @@ export default function OnboardingPage() {
                 transition={{ repeat: Infinity, duration: 1.4, ease: "easeInOut" }}
                 style={{ width: 56, height: 56, borderRadius: "50%", background: "var(--accent-dim)", border: "2px solid var(--accent)", margin: "0 auto 18px" }}
               />
-              <h2 style={{ fontWeight: 600 }}>Seeding your {subject} concept graph…</h2>
-              <p style={{ color: "var(--ink-2)" }}>Mapping concepts, prerequisites, and your starting point.</p>
+              <h2 style={{ fontWeight: 600 }}>Building your {subject} knowledge map…</h2>
+              <p style={{ color: "var(--ink-2)" }}>{documentIds.length ? "Reading your selected files to identify topics and prerequisites." : "Mapping concepts, prerequisites, and your starting point."}</p>
             </motion.section>
           )}
         </AnimatePresence>

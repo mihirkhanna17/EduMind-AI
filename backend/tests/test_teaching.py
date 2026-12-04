@@ -9,20 +9,38 @@ from sqlalchemy import select
 
 import app.services.teaching as teaching
 from app.db import SessionLocal
-from app.models import LessonBlock, Session, User
-from app.services.documents import chunk_text
+from app.models import LearnerProfile, LessonBlock, Session, User
+from app.services.documents import SourceExcerpt, chunk_text
 from app.services.onboarding import seed_concepts_for_user
-from app.services.response_cache import cache
+from app.services import lesson_planning
+from app.schemas import TeachingPlan, TeachingSection
 from app.services.subject_templates import get_template, seed_builtin_templates
 from app.services.teaching import (
-    BLOCK_SEQUENCE,
     generate_lesson_streaming,
     parse_lesson,
 )
 
-LESSON_JSON = "\n".join(
-    f"<<<{t}>>>\ncontent for {t}" for t in BLOCK_SEQUENCE
+PLAN = TeachingPlan(
+    focus="Use array indexes", approach="Start with a trace",
+    sections=[
+        TeachingSection(title="Trace an index", purpose="Follow a concrete lookup"),
+        TeachingSection(title="Where the index can go", purpose="Show the bounds"),
+    ],
+    next_step="",
 )
+LESSON_JSON = "<<<section_1>>>\ncontent for the trace\n<<<section_2>>>\ncontent for the bounds"
+
+
+@pytest.fixture(autouse=True)
+def planner(monkeypatch):
+    planned_contexts = []
+
+    async def fake_plan(task, messages):
+        planned_contexts.append(json.loads(messages[-1]["content"]))
+        return PLAN.model_dump_json()
+
+    monkeypatch.setattr(lesson_planning, "call_model", fake_plan)
+    return planned_contexts
 
 
 async def setup_user_session():
@@ -63,13 +81,18 @@ def mock_visual_classifier(
 
 
 @pytest.mark.asyncio
-async def test_lesson_generation_stores_all_seven_blocks(monkeypatch):
+async def test_lesson_generation_uses_planned_titles_and_order(monkeypatch, planner):
     counter = {"n": 0}
     monkeypatch.setattr(teaching, "stream_model", fake_stream(counter))
     mock_visual_classifier(monkeypatch)
     user_id, session_id, concept_id = await setup_user_session()
 
     async with SessionLocal() as db:
+        db.add(LearnerProfile(
+            user_id=user_id, goals={"main_goal": "Debug out-of-bounds errors"},
+            learning_prefs={"style": "Worked examples"}, time_constraints={"daily": "15 minutes"},
+        ))
+        await db.commit()
         events = [
             e
             async for e in generate_lesson_streaming(db, user_id, session_id, concept_id)
@@ -79,7 +102,12 @@ async def test_lesson_generation_stores_all_seven_blocks(monkeypatch):
     done = events[-1]
     assert len(deltas) == 3
     assert done["event"] == "done"
-    assert [b["type"] for b in done["blocks"]] == BLOCK_SEQUENCE
+    assert [b["content"].splitlines()[0] for b in done["blocks"]] == [
+        "## Trace an index", "## Where the index can go",
+    ]
+    assert planner[0]["learner"]["workspace_topic"] == "Arrays"
+    assert planner[0]["learner"]["goals"]["main_goal"] == "Debug out-of-bounds errors"
+    assert planner[0]["learner"]["preferences"]["style"] == "Worked examples"
 
     async with SessionLocal() as db:
         rows = (
@@ -87,12 +115,12 @@ async def test_lesson_generation_stores_all_seven_blocks(monkeypatch):
                 select(LessonBlock).where(LessonBlock.session_id == session_id)
             )
         ).all()
-    assert len(rows) == 7
+    assert len(rows) == 2
     assert all(r.concept_id == concept_id for r in rows)
 
 
 @pytest.mark.asyncio
-async def test_same_cohort_second_lesson_is_cache_hit(monkeypatch):
+async def test_identical_lesson_is_cached_and_start_fresh_replans(monkeypatch, planner):
     counter = {"n": 0}
     monkeypatch.setattr(teaching, "stream_model", fake_stream(counter))
     mock_visual_classifier(monkeypatch)
@@ -103,30 +131,32 @@ async def test_same_cohort_second_lesson_is_cache_hit(monkeypatch):
         events2 = [
             e async for e in generate_lesson_streaming(db, user_id, session_id, concept_id)
         ]
+        assert counter["n"] == len(planner) == 1
+        [e async for e in generate_lesson_streaming(db, user_id, session_id, concept_id, refresh=True)]
 
-    assert counter["n"] == 1  # one real generation only
+    assert counter["n"] == len(planner) == 2
     cached_delta = next(e for e in events2 if e["event"] == "delta")
     assert cached_delta.get("cached") is True
-    # cached lesson still stored for this session (7 + 7 rows total)
+    # Each run, including the cached lesson, has its own saved branch anchors.
     async with SessionLocal() as db:
         rows = (
             await db.scalars(
                 select(LessonBlock).where(LessonBlock.session_id == session_id)
             )
         ).all()
-    assert len(rows) == 14
+    assert len(rows) == 6
 
 
 @pytest.mark.asyncio
-async def test_reference_material_bypasses_shared_cache(monkeypatch):
+async def test_reference_material_bypasses_cache_and_reaches_planner(monkeypatch, planner):
     counter = {"n": 0}
     monkeypatch.setattr(teaching, "stream_model", fake_stream(counter))
     mock_visual_classifier(monkeypatch)
 
-    async def fake_search(db, user_id, q, limit=4):
-        return ["chunk from the student's own slides"]
+    async def fake_search(db, user_id, q, **kwargs):
+        return [SourceExcerpt(1, 1, "notes.pptx", "pptx", 4, "chunk from the student's own slides")]
 
-    monkeypatch.setattr(teaching, "search_chunks", fake_search)
+    monkeypatch.setattr(teaching, "search_sources", fake_search)
     user_id, session_id, concept_id = await setup_user_session()
 
     async with SessionLocal() as db:
@@ -134,19 +164,17 @@ async def test_reference_material_bypasses_shared_cache(monkeypatch):
         [e async for e in generate_lesson_streaming(db, user_id, session_id, concept_id, "my slides")]
 
     assert counter["n"] == 2  # personal-material lessons are never cache-shared
-    assert cache.get(f"teach:{concept_id}:default:low") is None
+    assert planner[0]["course_sources"][0]["from"] == "notes.pptx, slide 4"
 
 
 def test_parse_lesson_rejects_empty():
     with pytest.raises(ValueError):
-        parse_lesson("no markers here at all")
+        parse_lesson("   ", PLAN)
 
 
-def test_parse_lesson_accepts_adaptive_sections_and_skips_preamble():
-    # section types are agent-chosen per concept/learner — parser is open-ended
-    raw = "Sure, here's the lesson!\n<<<intuition>>>\nA\n<<<worked_example>>>\nX\n<<<summary>>>\nB"
-    blocks = parse_lesson(raw)
-    assert [b["type"] for b in blocks] == ["intuition", "worked_example", "summary"]
+def test_parse_lesson_preserves_plain_markdown():
+    raw = "### A concrete example\n\nFollow what happens to the index."
+    assert parse_lesson(raw, PLAN) == [{"type": "section", "content": raw}]
 
 
 @pytest.mark.asyncio

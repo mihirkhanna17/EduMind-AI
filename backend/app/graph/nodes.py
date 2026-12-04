@@ -5,130 +5,93 @@ stays fixed.
 from __future__ import annotations
 
 import json
+import re
 
 from app.graph.state import EdumindState
 from app.models.router import Task, call_model
+from app.services.lesson_planning import conversation_context, planned_teaching_messages, read_learner_context
 
 VALID_MODES = {"teach", "assess", "branch", "diagram", "revise", "end_session"}
 
 _CLASSIFY_SYSTEM = """You classify a student's message into exactly one mode for a tutoring system.
 Modes:
 - teach: wants a concept explained, a lesson, or to continue learning
-- assess: wants a quiz/test, or is answering an assessment question
+- assess: explicitly asks to take a quiz, a test, or a diagnostic
 - branch: a side-question about something inside the current lesson ("wait, why...", "what if...")
 - diagram: about an image/diagram/figure (uploading, pointing at, or asking about one)
 - revise: wants to review/revise previously learned material or spaced repetition
 - end_session: is done for now ("that's all", "bye", "end session")
 
+Interpret the latest message using the prior conversation. An acknowledgment or
+answer to an ordinary tutoring question should continue teaching. Route to diagram
+or assessment only when the student is requesting that feature.
+
 Reply with the mode word only, nothing else."""
 
 
+_CONTINUE = re.compile(
+    r"(?:yes|yep|yeah|sure|ok(?:ay)?|absolutely|please do|go on|continue|go ahead|show me)"
+    r"(?:[, ]+please)?[.!?\s]*",
+    re.IGNORECASE,
+)
+
+
 async def router_node(state: EdumindState) -> dict:
-    """Cheap-model intent classification → sets state['mode']."""
-    raw = await call_model(
-        Task.classify_intent,
-        [
-            {"role": "system", "content": _CLASSIFY_SYSTEM},
-            {"role": "user", "content": state.get("user_message", "")},
-        ],
-    )
-    mode = raw.strip().lower().split()[0] if raw.strip() else "teach"
-    if mode not in VALID_MODES:
+    message = state.get("user_message", "")
+    history = state.get("client_history")
+    if history is None:
+        history = state.get("message_history", [])
+    recent = conversation_context(history)
+    has_context = any(turn["role"] == "bot" for turn in recent) or bool(state.get("lesson_context"))
+    if has_context and _CONTINUE.fullmatch(message.strip()):
         mode = "teach"
+    else:
+        raw = await call_model(
+            Task.classify_intent,
+            [
+                {"role": "system", "content": _CLASSIFY_SYSTEM},
+                {"role": "user", "content": json.dumps({"conversation": recent[-4:], "latest_message": message})},
+            ],
+        )
+        mode = raw.strip().lower().split()[0] if raw.strip() else "teach"
+        if mode not in VALID_MODES:
+            mode = "teach"
     return {
         "mode": mode,
-        "message_history": [{"role": "user", "content": state.get("user_message", "")}],
+        "turn_history": recent,
+        "message_history": [{"role": "user", "content": message}],
     }
 
-
-# --- Stubs, replaced in later phases -------------------------------------
 
 async def diagnostic_node(state: EdumindState) -> dict:
-    """Assessment runs over its own REST endpoints (/assessment/start, /answer)
-    so the frontend can render a proper quiz UI. In chat, this node hands off."""
-    return {
-        "response": (
-            "Let's check where you stand. Starting a short diagnostic quiz — "
-            "answer a few questions and I'll map your current level."
-        ),
-        "message_history": [{"role": "bot", "content": "[started diagnostic assessment]"}],
-    }
-
-
-_CHAT_TEACH_PROMPT = """You are Edumind's teaching agent in an ongoing tutoring conversation.
-{concept_line}
-Recent conversation:
-{history}
-
-Student's message: {message}
-
-Answer the student's actual message — if they asked about something different from
-the current concept, teach what they asked about; do not steer back. Reply as a
-great tutor in markdown, focused (under 250 words), and end with one short
-check-in question."""
+    response = "The Diagnostic tab is ready. Select Start diagnostic to begin the quiz."
+    return {"response": response, "message_history": [{"role": "bot", "content": response}]}
 
 
 async def teaching_node(state: EdumindState) -> dict:
-    """Conversational teaching for chat-classified 'teach' turns. Answers the
-    student's actual message with conversation history as context. (The full
-    7-block pedagogical lesson runs on the explicit /teach/stream path.)"""
+    """Plan and teach a conversational turn, including contextual follow-ups."""
     from app.db import SessionLocal
-    from app.models import Concept
+    from app.services.teaching import lesson_sources, source_context
 
-    concept_line = ""
-    concept_id = state.get("current_concept_id")
-    if concept_id:
+    learner = {"subject": state.get("current_subject")}
+    sources = []
+    if state.get("user_id") is not None:
         async with SessionLocal() as db:
-            concept = await db.get(Concept, concept_id)
-        if concept:
-            concept_line = f"Concept currently open on their canvas: {concept.name} ({concept.subject})."
+            concept, learner = await read_learner_context(
+                db, state["user_id"], state.get("current_concept_id"), state.get("current_subject"),
+            )
+            if concept:
+                sources = await lesson_sources(db, state["user_id"], concept)
 
-    history = state.get("message_history") or []
-    tail = "\n".join(f"{m['role']}: {m['content'][:350]}" for m in history[-8:]) or "(start of session)"
-
-    answer = await call_model(
-        Task.teach_concept,
-        [
-            {
-                "role": "user",
-                "content": _CHAT_TEACH_PROMPT.format(
-                    concept_line=concept_line,
-                    history=tail,
-                    message=state.get("user_message", ""),
-                ),
-            }
-        ],
-    )
-    return {
-        "response": answer,
-        "message_history": [{"role": "bot", "content": answer}],
-    }
-
-
-async def branch_node(state: EdumindState) -> dict:
-    """Chat-detected side-question: answer it inline on the current thread.
-    (Block-anchored branches with true thread-forking go through POST /branches,
-    which copies this thread's checkpoint into a new thread_id.)"""
-    history = state.get("message_history") or []
-    tail = "\n".join(f"{m['role']}: {m['content'][:400]}" for m in history[-6:])
-    answer = await call_model(
-        Task.teach_concept,
-        [
-            {
-                "role": "user",
-                "content": (
-                    "A student asked a side-question during a lesson.\n"
-                    f"Recent conversation:\n{tail or '(none)'}\n\n"
-                    f"Side-question: {state.get('user_message', '')}\n\n"
-                    "Answer it directly and concisely in markdown without re-teaching the lesson."
-                ),
-            }
-        ],
-    )
-    return {
-        "response": answer,
-        "message_history": [{"role": "bot", "content": answer}],
-    }
+    _, messages = await planned_teaching_messages({
+        "request": state.get("user_message", ""),
+        "learner": learner,
+        "conversation": state.get("turn_history", []),
+        "current_lesson": state.get("lesson_context"),
+        "course_sources": source_context(sources),
+    })
+    answer = await call_model(Task.teach_concept, messages)
+    return {"response": answer, "message_history": [{"role": "bot", "content": answer}]}
 
 
 async def image_node(state: EdumindState) -> dict:

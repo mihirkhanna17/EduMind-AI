@@ -3,7 +3,7 @@
 import { AnimatePresence, motion } from "framer-motion";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import BranchMain from "@/components/BranchMain";
 import KnowledgeCanvas from "@/components/canvas/KnowledgeCanvas";
 import { layoutGraph, type PlacedNode } from "@/components/canvas/layout";
@@ -46,6 +46,7 @@ export default function LearnPage() {
   const [allSubjects, setAllSubjects] = useState<string[]>([]);
   const [newChatOpen, setNewChatOpen] = useState(false);
   const [newChatText, setNewChatText] = useState("");
+  const linkedConcept = useRef<number | null>(null);
 
   const refreshGraph = useCallback(async (uid: number, subj: string) => {
     try {
@@ -76,6 +77,8 @@ export default function LearnPage() {
     if (!u) return void router.replace("/");
     const s = loadSubject(u.id);
     if (!s) return void router.replace("/onboarding");
+    const conceptId = Number(new URLSearchParams(window.location.search).get("concept"));
+    linkedConcept.current = Number.isSafeInteger(conceptId) && conceptId > 0 ? conceptId : null;
     setUser(u);
     setSubject(s);
     connect(u, s);
@@ -121,6 +124,15 @@ export default function LearnPage() {
     [user]
   );
 
+  useEffect(() => {
+    if (!linkedConcept.current || !nodes.length) return;
+    const node = layoutGraph(nodes, edges).find((topic) => topic.id === linkedConcept.current);
+    if (node) {
+      linkedConcept.current = null;
+      void openConcept(node);
+    }
+  }, [nodes, edges, openConcept]);
+
   function selectConceptById(conceptId: number) {
     const placed = layoutGraph(nodes, edges).find((n) => n.id === conceptId);
     if (placed) void openConcept(placed);
@@ -133,18 +145,36 @@ export default function LearnPage() {
     if (placed) void openConcept(placed);
   }
 
-  /* "Go deeper" from a workspace diagram → branch anchored to the open lesson */
+  /* Anchor visual follow-ups to the lesson when one is open, or to the topic. */
   async function branchFromDiagram(context: string) {
-    if (!user || !sessionId || !firstBlockId) return;
+    if (!user || !sessionId || !selected) return;
     const r = await openBranch({
       user_id: user.id,
       session_id: sessionId,
       parent_block_id: firstBlockId,
+      concept_id: selected.id,
       question: `Go deeper on this part of the diagram — ${context.slice(0, 300)}`,
     });
     setPanelItems((xs) => [
       { key: `branch-${r.branch_id}`, kind: "branch", conceptId: selected?.id, branch: r },
       ...xs,
+    ]);
+  }
+
+  async function branchFromReply(parent: PanelItem, question: string, quote: string, reply: string) {
+    if (!user || !sessionId || !parent.branch) throw new Error("Open a learning session first.");
+    const branch = await openBranch({
+      user_id: user.id,
+      session_id: sessionId,
+      concept_id: parent.conceptId ?? selected?.id,
+      parent_thread_id: parent.branch.thread_id,
+      source_text: quote || undefined,
+      source_reply: reply,
+      question,
+    });
+    setPanelItems((items) => [
+      { key: `branch-${branch.branch_id}`, kind: "branch", conceptId: parent.conceptId ?? selected?.id, branch },
+      ...items,
     ]);
   }
 
@@ -183,7 +213,7 @@ export default function LearnPage() {
   function switchSubject(s: string) {
     if (!user) return;
     saveSubject(user.id, s);
-    window.location.reload(); // clean slate: new graph, new session
+    window.location.assign("/learn");
   }
 
   async function regenerateSim(item: PanelItem) {
@@ -281,6 +311,9 @@ export default function LearnPage() {
         </button>
         <Link href="/profile" className="btn" style={{ fontSize: 13 }}>
           Profile
+        </Link>
+        <Link href="/profile#study-material" className="btn" style={{ fontSize: 13 }}>
+          Study material
         </Link>
         <Link href="/dashboard" className="btn" style={{ fontSize: 13 }}>
           Twin
@@ -484,7 +517,9 @@ export default function LearnPage() {
             {sessionId &&
               (mainView.type === "branch" ? (
                 <BranchMain
+                  key={mainView.item.branch!.branch_id}
                   branch={mainView.item.branch!}
+                  onBranch={(question, quote, reply) => branchFromReply(mainView.item, question, quote, reply)}
                   onBack={() => setMainView({ type: "lesson" })}
                 />
               ) : (
@@ -533,6 +568,7 @@ export default function LearnPage() {
             onBranchFromDiagram={(ctx) => void branchFromDiagram(ctx)}
             onRegenerateSim={(item) => void regenerateSim(item)}
             onMakeBranchMain={(item) => setMainView({ type: "branch", item })}
+            onBranchFromReply={branchFromReply}
           />
         </aside>
       </div>

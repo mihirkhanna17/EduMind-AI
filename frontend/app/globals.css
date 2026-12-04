@@ -194,6 +194,36 @@ textarea.input {
   padding: 12px;
   overflow-x: auto;
 }
+.markdown .katex-display {
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding-block: 2px;
+}
+.material-citation {
+  display: block;
+  padding: 4px 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent-strong);
+  text-align: left;
+  font-size: inherit;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.material-citation:hover {
+  text-decoration: underline;
+}
+.inline-citation {
+  padding: 0 2px;
+  border: 0;
+  background: transparent;
+  color: var(--accent-strong);
+  font: inherit;
+  cursor: pointer;
+}
+.inline-citation:hover {
+  text-decoration: underline;
+}
 .markdown ul,
 .markdown ol {
   padding-left: 1.3em;

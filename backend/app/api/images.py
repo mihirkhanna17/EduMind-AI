@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import logging
+
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, UploadFile
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_db
@@ -9,6 +12,7 @@ from app.models import Diagram
 from app.services import images as svc
 
 router = APIRouter(prefix="/images", tags=["images"])
+logger = logging.getLogger(__name__)
 
 
 def _diagram_out(d: Diagram) -> dict:
@@ -38,6 +42,9 @@ async def fetch_image(req: FetchRequest, db: AsyncSession = Depends(get_db)):
         raise HTTPException(503, str(e))
     except ValueError as e:
         raise HTTPException(404, str(e))
+    except httpx.HTTPError as exc:
+        logger.warning("Diagram search failed (%s)", type(exc).__name__)
+        raise HTTPException(502, "The image search service is unavailable. Try again or generate a diagram.") from exc
 
 
 class GenerateRequest(BaseModel):
@@ -97,11 +104,23 @@ async def ask_region(diagram_id: int, req: AskRequest, db: AsyncSession = Depend
 class CropRequest(BaseModel):
     bbox: list[float] = Field(min_length=4, max_length=4)  # [x, y, w, h] normalized
 
+    @field_validator("bbox")
+    @classmethod
+    def valid_bounds(cls, box: list[float]) -> list[float]:
+        x, y, w, h = box
+        if not (0 <= x < 1 and 0 <= y < 1 and 0 < w <= 1 and 0 < h <= 1 and x + w <= 1.000001 and y + h <= 1.000001):
+            raise ValueError("Select a rectangle inside the image.")
+        return box
+
 
 @router.post("/{diagram_id}/crop")
 async def crop(diagram_id: int, req: CropRequest, db: AsyncSession = Depends(get_db)):
     d = await db.get(Diagram, diagram_id)
     if d is None:
         raise HTTPException(404, "Diagram not found")
-    description, cached = await svc.describe_crop(db, d, req.bbox)
+    try:
+        description, cached = await svc.describe_crop(db, d, req.bbox)
+    except Exception as exc:
+        logger.warning("Diagram crop failed (%s)", type(exc).__name__)
+        raise HTTPException(502, "Could not analyze this crop. Try another selection.") from exc
     return {"description": description, "cached": cached}

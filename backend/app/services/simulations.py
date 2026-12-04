@@ -32,6 +32,10 @@ First choose the ONE best-suited library:
 - d3    → data & graph structures, sorting/searching visualizations, trees
 - three → genuinely 3D/spatial concepts
 
+Keep the implementation compact. Make a functional first scene with just one
+or two controls, minimal CSS, and no auxiliary panels or decoration. Return the
+complete document within 90 lines.
+
 Output exactly two sections with these markers:
 
 <<<library>>>
@@ -101,7 +105,7 @@ async def get_or_generate(
 
     prefs = (profile.learning_prefs if profile else {}) or {}
     raw = await call_model(
-        Task.teach_concept,  # spec: reuse the mid-tier teach route
+        Task.generate_simulation,
         [
             {
                 "role": "user",

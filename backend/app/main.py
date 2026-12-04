@@ -1,8 +1,10 @@
 from contextlib import asynccontextmanager
+from typing import Literal
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from google.genai import errors
+from pydantic import BaseModel, Field
 
 from fastapi.staticfiles import StaticFiles
 
@@ -72,29 +74,39 @@ async def health():
     return {"status": "ok"}
 
 
+class ChatTurn(BaseModel):
+    role: Literal["user", "bot"]
+    content: str = Field(max_length=24000)
+
+
 class ChatRequest(BaseModel):
     user_id: int
     session_id: int
     message: str
     concept_id: int | None = None  # concept in focus (teaching/misconception context)
     thread_id: str | None = None  # branch threads pass their own id
+    subject: str | None = Field(default=None, max_length=120)
+    history: list[ChatTurn] | None = Field(default=None, max_length=10)
+    lesson_context: str | None = Field(default=None, max_length=16000)
 
 
 @app.post("/chat")
 async def chat(req: ChatRequest):
-    """Phase 3 smoke endpoint: routes a message through the graph.
-
-    Feature nodes are stubs until their phases land; the router node
-    classifies for real (requires POE_API_KEY).
-    """
+    """Route a conversational turn with the context visible in the workspace."""
     thread_id = req.thread_id or f"session-{req.session_id}"
-    result = await app.state.graph.ainvoke(
-        {
-            "user_id": req.user_id,
-            "session_id": req.session_id,
-            "user_message": req.message,
-            "current_concept_id": req.concept_id,
-        },
-        config={"configurable": {"thread_id": thread_id}},
-    )
+    try:
+        result = await app.state.graph.ainvoke(
+            {
+                "user_id": req.user_id,
+                "session_id": req.session_id,
+                "user_message": req.message,
+                "current_concept_id": req.concept_id,
+                "current_subject": req.subject,
+                "client_history": [turn.model_dump() for turn in req.history] if req.history is not None else None,
+                "lesson_context": req.lesson_context,
+            },
+            config={"configurable": {"thread_id": thread_id}},
+        )
+    except errors.APIError as exc:
+        raise HTTPException(503, "The tutor is temporarily unavailable. Try sending your question again.") from exc
     return {"mode": result.get("mode"), "response": result.get("response")}

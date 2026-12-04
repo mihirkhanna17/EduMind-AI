@@ -1,128 +1,56 @@
-"""Adaptive Teaching Engine.
-
-Every lesson follows the pedagogical template:
-intuition → analogy → theory → real_world_example → counter_example
-→ interactive_question → summary
-
-One mid-tier call generates all seven blocks as JSON; blocks are stored as
-lesson_blocks rows. Near-identical lessons are served from the response cache
-(keyed by concept + learner cohort features), and generation is streamable.
-"""
+"""Stream and store lessons with a structure chosen by the teaching planner."""
 
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import AsyncIterator
+from dataclasses import asdict
+from hashlib import sha256
+from uuid import uuid4
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models import Concept, LearnerConceptState, LearnerProfile, LessonBlock
-from app.models.router import Task, call_model, stream_model
-from app.services.documents import search_chunks
+from app.models import Concept, LessonBlock
+from app.models.router import ROUTES, Task, call_model, stream_model
+from app.schemas import TeachingPlan
+from app.services.documents import SourceExcerpt, search_sources
+from app.services.lesson_planning import planned_teaching_messages, read_learner_context
 from app.services.response_cache import cache
 
-BLOCK_SEQUENCE = [
-    "intuition",
-    "analogy",
-    "theory",
-    "real_world_example",
-    "counter_example",
-    "interactive_question",
-    "summary",
-]
-
-# Long markdown inside JSON breaks too often (unescaped quotes/newlines), so
-# lessons use explicit section markers instead — trivially parseable and the
-# stream stays human-readable.
-_LESSON_PROMPT = """You are Edumind's teaching agent. Teach ONE concept as a structured lesson,
-designing the lesson STRUCTURE for this specific concept and this specific learner.
-
-Concept: {concept} (subject: {subject})
-Learner profile:
-- current confidence in this concept: {confidence:.2f} (0 = new, 1 = solid)
-- learning preferences: {prefs}
-- known misconceptions to gently correct: {misconceptions}
-{context_section}
-First decide which sections THIS concept and THIS learner actually need — do not
-use a fixed template. Choose 4-7 sections from:
-  intuition, analogy, theory, worked_example, real_world_example, counter_example,
-  common_mistakes, practice, interactive_question, summary
-Rules:
-- pick what fits: a math-heavy concept may want theory + worked_example; a
-  conceptual one may want intuition + analogy; a procedure may want practice
-- if misconceptions are listed, include counter_example or common_mistakes to fix them
-- ALWAYS end with interactive_question (ONE question) then summary (3-5 bullets)
-- order the sections in whatever sequence teaches best for this learner's preferences
-
-Begin each section with its marker on its own line, then markdown content:
-<<<section_name>>>
-content...
-
-Each section is 60-180 words (summary may be shorter). No text before the first
-marker. LaTeX is supported: wrap inline math in \\( \\) and display math in \\[ \\].
-Calibrate depth to confidence: low → slower, more scaffolding; high → denser."""
+_SECTION_MARKER = re.compile(r"^<<<\s*(section_\d+)\s*>>>[ \t]*$", re.MULTILINE)
 
 
-def _cohort_key(confidence: float, prefs: dict) -> str:
-    """Cache cohort: learners with the same style + level band share lessons."""
-    band = "low" if confidence < 0.34 else "mid" if confidence < 0.67 else "high"
-    style = str(prefs.get("style", "default")).lower().replace(" ", "-")[:40]
-    return f"{style}:{band}"
-
-
-async def _lesson_inputs(db: AsyncSession, user_id: int, concept_id: int) -> dict:
-    concept = await db.get(Concept, concept_id)
-    if concept is None:
-        raise ValueError(f"Concept {concept_id} not found")
-    state = await db.get(LearnerConceptState, (user_id, concept_id))
-    profile = await db.get(LearnerProfile, user_id)
-    prefs = (profile.learning_prefs if profile else {}) or {}
-    confidence = state.confidence if state else 0.0
-    misconceptions = [
-        m["text"] for m in (state.misconceptions or []) if not m.get("resolved")
-    ] if state else []
-    return {
-        "concept": concept,
-        "confidence": confidence,
-        "prefs": prefs,
-        "misconceptions": misconceptions,
-    }
-
-
-def _build_prompt(inputs: dict, retrieved: list[str]) -> str:
-    context_section = ""
-    if retrieved:
-        joined = "\n---\n".join(retrieved)
-        context_section = (
-            "\nThe learner uploaded course material. Ground the lesson in it where relevant:\n"
-            f"<course_material>\n{joined}\n</course_material>\n"
-        )
-    return _LESSON_PROMPT.format(
-        concept=inputs["concept"].name,
-        subject=inputs["concept"].subject,
-        confidence=inputs["confidence"],
-        prefs=json.dumps(inputs["prefs"]) if inputs["prefs"] else "none given",
-        misconceptions="; ".join(inputs["misconceptions"]) or "none recorded",
-        context_section=context_section,
+async def lesson_sources(
+    db: AsyncSession, user_id: int, concept: Concept, reference_query: str | None = None,
+) -> list[SourceExcerpt]:
+    return await search_sources(
+        db, user_id, reference_query or concept.name, subject=concept.subject, concept_id=concept.id,
     )
 
 
-def parse_lesson(raw: str) -> list[dict]:
-    """Split marker-delimited lesson text into typed blocks. Section types are
-    open-ended — the agent designs the structure per concept/learner."""
-    import re
+def source_context(sources: list[SourceExcerpt]) -> list[dict]:
+    return [
+        {"citation": f"[{i}]", "from": source.label, "excerpt": source.content}
+        for i, source in enumerate(sources, start=1)
+    ]
 
-    parts = re.split(r"<<<\s*([a-z_]+)\s*>>>", raw)
-    # parts = [preamble, type1, content1, type2, content2, ...]
-    blocks = []
-    for i in range(1, len(parts) - 1, 2):
-        block_type = parts[i].strip()
-        content = parts[i + 1].strip()
-        if content:
-            blocks.append({"type": block_type, "content": content})
+
+def parse_lesson(raw: str, plan: TeachingPlan) -> list[dict]:
+    parts = _SECTION_MARKER.split(raw)
+    if len(parts) == 1:
+        if not raw.strip():
+            raise ValueError("The teacher returned an empty lesson.")
+        return [{"type": "section", "content": raw.strip()}]
+    titles = {f"section_{i}": " ".join(section.title.split()) for i, section in enumerate(plan.sections, 1)}
+    blocks = [{"type": "section", "content": parts[0].strip()}] if parts[0].strip() else []
+    for marker, body in zip(parts[1::2], parts[2::2]):
+        if body.strip():
+            title = titles.get(marker)
+            blocks.append({"type": "section", "content": f"## {title}\n\n{body.strip()}" if title else body.strip()})
     if not blocks:
-        raise ValueError(f"No lesson sections found in output: {raw[:200]}")
+        raise ValueError("The teacher returned an empty lesson.")
     return blocks
 
 
@@ -132,14 +60,19 @@ async def store_lesson(
     concept_id: int,
     blocks: list[dict],
     parent_block_id: int | None = None,
+    *,
+    sources: list[SourceExcerpt] | None = None,
 ) -> list[LessonBlock]:
     rows = []
-    for b in blocks:
+    generation_id = uuid4().hex
+    for index, b in enumerate(blocks):
         row = LessonBlock(
             session_id=session_id,
             concept_id=concept_id,
             type=b["type"],
             content=b["content"],
+            generation_id=generation_id,
+            source_chunk_ids=[source.chunk_id for source in sources] if index == 0 and sources else None,
             parent_block_id=parent_block_id,
         )
         db.add(row)
@@ -154,53 +87,59 @@ async def generate_lesson_streaming(
     session_id: int,
     concept_id: int,
     reference_query: str | None = None,
+    *,
+    refresh: bool = False,
 ) -> AsyncIterator[dict]:
     """Yields {"event": "delta", "text": ...} during generation, then one
     {"event": "done", "blocks": [...]} with stored block ids.
 
     Cache hit → a single delta with the full lesson, then done (blocks are
     still stored per session so branching has anchors)."""
-    inputs = await _lesson_inputs(db, user_id, concept_id)
-    # Lessons ground themselves in the student's uploaded material by default —
-    # the concept name is the retrieval query unless a specific one is given.
-    query = reference_query or inputs["concept"].name
-    try:
-        retrieved = await search_chunks(db, user_id, query)
-    except Exception:
-        retrieved = []
-
-    cache_key = f"teach:{concept_id}:{_cohort_key(inputs['confidence'], inputs['prefs'])}"
-    raw = cache.get(cache_key) if not retrieved else None  # personal material → no shared cache
-
-    if raw is None:
-        prompt = _build_prompt(inputs, retrieved)
+    concept, learner = await read_learner_context(db, user_id, concept_id)
+    if concept is None:
+        raise ValueError(f"Concept {concept_id} not found")
+    retrieved = await lesson_sources(db, user_id, concept, reference_query)
+    context = {
+        "request": f"Teach me {concept.name}.",
+        "learner": learner,
+        "course_sources": source_context(retrieved),
+    }
+    identity = json.dumps(
+        [user_id, concept_id, ROUTES[Task.plan_teaching], ROUTES[Task.teach_concept], context],
+        sort_keys=True,
+    )
+    cache_key = f"planned-lesson:{sha256(identity.encode()).hexdigest()}"
+    cached = cache.get(cache_key) if not retrieved and not refresh else None
+    if cached is None:
+        plan, messages = await planned_teaching_messages(context, lesson=True)
         collected: list[str] = []
-        async for ev in stream_model(Task.teach_concept, [{"role": "user", "content": prompt}]):
-            if ev["replace"]:
-                collected = [ev["text"]]
-                yield {"event": "replace", "text": ev["text"]}
+        async for event in stream_model(Task.teach_concept, messages):
+            if event["replace"]:
+                collected = [event["text"]]
+                yield {"event": "replace", "text": event["text"]}
             else:
-                collected.append(ev["text"])
-                yield {"event": "delta", "text": ev["text"]}
-        raw = "".join(collected)
-        if not retrieved:
-            cache.set(cache_key, raw)
+                collected.append(event["text"])
+                yield {"event": "delta", "text": event["text"]}
+        blocks = parse_lesson("".join(collected), plan)
     else:
-        yield {"event": "delta", "text": raw, "cached": True}
+        blocks = json.loads(cached)
+        yield {"event": "delta", "text": "\n\n".join(block["content"] for block in blocks), "cached": True}
 
-    blocks = parse_lesson(raw)
-    rows = await store_lesson(db, session_id, concept_id, blocks)
+    rows = await store_lesson(db, session_id, concept_id, blocks, sources=retrieved)
+    if not retrieved and cached is None:
+        cache.set(cache_key, json.dumps(blocks))
     yield {
         "event": "done",
         "blocks": [
             {"id": r.id, "type": r.type, "content": r.content} for r in rows
         ],
+        "sources": [asdict(source) for source in retrieved],
     }
 
     # Visualization-need agent: one cheap call, cached per concept. It decides
     # image and simulation INDEPENDENTLY — a topic can deserve both, either,
     # or neither. The frontend auto-fetches images and offers simulations.
-    suggestion = await classify_visual_need(inputs["concept"])
+    suggestion = await classify_visual_need(concept)
     if suggestion["image"] or suggestion["simulation"]:
         yield {"event": "visual", **suggestion}
 

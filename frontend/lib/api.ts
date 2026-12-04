@@ -6,6 +6,7 @@ import type {
   GraphEdge,
   GraphNode,
   LessonBlock,
+  MaterialSource,
   OnboardingQuestion,
   QuizQuestion,
   Simulation,
@@ -16,6 +17,12 @@ import type {
 
 export const API = process.env.NEXT_PUBLIC_API_URL ?? "http://127.0.0.1:8000";
 
+export class ApiError extends Error {
+  constructor(public status: number, message: string) {
+    super(message);
+  }
+}
+
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${API}${path}`, {
     headers: { "Content-Type": "application/json" },
@@ -23,7 +30,7 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
   });
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
-    throw new Error(body.detail ?? `${res.status} ${res.statusText}`);
+    throw new ApiError(res.status, typeof body.detail === "string" ? body.detail : `${res.status} ${res.statusText}`);
   }
   return res.json();
 }
@@ -47,6 +54,7 @@ export const completeOnboarding = (payload: {
   user_id: number;
   subject: string;
   answers: Record<string, unknown>;
+  document_ids?: number[];
   academic_profile?: Record<string, unknown>;
   goals?: Record<string, unknown>;
   time_constraints?: Record<string, unknown>;
@@ -77,21 +85,32 @@ export interface VisualSuggestion {
   sim_query: string;
 }
 
+interface LessonContent {
+  blocks: LessonBlock[];
+  sources: MaterialSource[];
+}
+
 export async function streamLesson(
   userId: number,
   sessionId: number,
   conceptId: number,
   onDelta: (text: string, replace: boolean) => void,
-  onVisual?: (suggestion: VisualSuggestion) => void
-): Promise<LessonBlock[]> {
+  onVisual?: (suggestion: VisualSuggestion) => void,
+  signal?: AbortSignal,
+  refresh = false,
+): Promise<LessonContent> {
   const res = await fetch(
-    `${API}/teach/stream?user_id=${userId}&session_id=${sessionId}&concept_id=${conceptId}`
+    `${API}/teach/stream?user_id=${userId}&session_id=${sessionId}&concept_id=${conceptId}&refresh=${refresh}`,
+    { signal },
   );
-  if (!res.ok || !res.body) throw new Error(`stream failed: ${res.status}`);
+  if (!res.ok || !res.body) {
+    const body = await res.json().catch(() => ({}));
+    throw new Error(body.detail ?? "The lesson could not be started.");
+  }
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
-  let blocks: LessonBlock[] = [];
+  let lesson: LessonContent | undefined;
 
   for (;;) {
     const { done, value } = await reader.read();
@@ -106,11 +125,13 @@ export async function streamLesson(
       const payload = JSON.parse(dataMatch[1]);
       if (eventMatch[1] === "delta") onDelta(payload.text, false);
       else if (eventMatch[1] === "replace") onDelta(payload.text, true);
-      else if (eventMatch[1] === "done") blocks = payload.blocks;
+      else if (eventMatch[1] === "done") lesson = payload;
+      else if (eventMatch[1] === "error") throw new Error(payload.detail);
       else if (eventMatch[1] === "visual" && onVisual) onVisual(payload as VisualSuggestion);
     }
   }
-  return blocks;
+  if (!lesson) throw new Error("The lesson was interrupted. Try again.");
+  return lesson;
 }
 
 /* chat (router-classified) */
@@ -120,6 +141,9 @@ export const chat = (payload: {
   message: string;
   concept_id?: number | null;
   thread_id?: string | null;
+  subject?: string;
+  history?: { role: "user" | "bot"; content: string }[];
+  lesson_context?: string;
 }) => post<{ mode: string; response: string }>("/chat", payload);
 
 /* assessment */
@@ -143,6 +167,8 @@ export const openBranch = (payload: {
   concept_id?: number | null; // free-form "new chat" anchor
   question: string;
   parent_thread_id?: string;
+  source_text?: string;
+  source_reply?: string;
 }) => post<BranchInfo & { response: string }>("/branches", payload);
 export const deleteBranch = (branchId: number) =>
   req<{ deleted: number }>(`/branches/${branchId}`, { method: "DELETE" });
@@ -176,23 +202,83 @@ export const cachedSimulation = (userId: number, conceptId: number) =>
   );
 
 /* study material */
-export async function uploadDocument(userId: number, file: File) {
+export interface CourseDocument {
+  document_id: number;
+  filename: string;
+  source_type: "pdf" | "ppt" | "pptx";
+  subject: string | null;
+  has_indexed_text: boolean;
+}
+
+export const listCourseDocuments = (userId: number, subject: string) =>
+  req<{ documents: CourseDocument[] }>(
+    `/documents?user_id=${userId}&subject=${encodeURIComponent(subject)}`
+  );
+
+export async function uploadDocument(userId: number, subject: string, file: File) {
   const form = new FormData();
   form.append("file", file);
-  const res = await fetch(`${API}/documents/upload?user_id=${userId}`, {
+  const res = await fetch(`${API}/documents/upload?user_id=${userId}&subject=${encodeURIComponent(subject)}`, {
     method: "POST",
     body: form,
   });
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
-    throw new Error(body.detail ?? "upload failed");
+    throw new Error(body.detail ?? "The file could not be uploaded.");
   }
-  return res.json() as Promise<{ document_id: number; filename: string }>;
+  return res.json() as Promise<CourseDocument>;
 }
-export const generateRoadmap = (userId: number, documentId: number, subject: string) =>
-  post<{ added_concepts: { id: number; name: string }[]; skipped_existing: number }>(
+
+export interface MaterialTopic {
+  id: number;
+  name: string;
+}
+
+export interface ReaderDocument extends CourseDocument {
+  page_count: number;
+  has_original: boolean;
+}
+
+export interface ReaderPage {
+  text: string;
+  image: string | null;
+}
+
+export type PageRegion = [number, number, number, number];
+export type ReaderTurn = { role: "user" | "bot"; content: string };
+
+const readerPath = (documentId: number) => `/documents/${documentId}/reader`;
+const readerHeaders = (token: string) => ({ Authorization: `Bearer ${token}` });
+
+export const getReaderDocument = (token: string, documentId: number, signal: AbortSignal) =>
+  req<ReaderDocument>(readerPath(documentId), { headers: readerHeaders(token), signal });
+
+export const getReaderPage = (token: string, documentId: number, page: number, signal: AbortSignal) =>
+  req<ReaderPage>(`${readerPath(documentId)}/pages/${page}`, { headers: readerHeaders(token), signal });
+
+export function attachReaderOriginal(token: string, documentId: number, file: File) {
+  const body = new FormData();
+  body.append("file", file);
+  return req<Pick<ReaderDocument, "page_count" | "has_original">>(`${readerPath(documentId)}/original`, {
+    method: "POST", headers: readerHeaders(token), body,
+  });
+}
+
+export const askReaderPage = (
+  token: string, documentId: number, page: number,
+  question: { question: string; quote?: string; region?: PageRegion; history: ReaderTurn[] },
+  signal: AbortSignal,
+) => req<{ answer: string }>(`${readerPath(documentId)}/pages/${page}/ask`, {
+  method: "POST",
+  headers: { ...readerHeaders(token), "Content-Type": "application/json" },
+  body: JSON.stringify(question),
+  signal,
+});
+
+export const generateRoadmap = (userId: number, documentIds: number[], subject: string) =>
+  post<{ topics: MaterialTopic[]; added_concepts: MaterialTopic[]; skipped_existing: number }>(
     "/documents/roadmap",
-    { user_id: userId, document_id: documentId, subject }
+    { user_id: userId, document_ids: documentIds, subject }
   );
 export const askRegion = (diagramId: number, regionLabel: string, question: string) =>
   post<{ answer: string }>(`/images/${diagramId}/ask`, {
@@ -207,8 +293,10 @@ export const getSimulation = (userId: number, conceptId: number, force = false) 
   post<Simulation>("/simulations", { user_id: userId, concept_id: conceptId, force });
 
 /* stored lessons + plan */
-export const getStoredLesson = (userId: number, conceptId: number) =>
-  req<{ blocks: LessonBlock[] }>(`/teach/lessons?user_id=${userId}&concept_id=${conceptId}`);
+export const getStoredLesson = (userId: number, conceptId: number, signal?: AbortSignal) =>
+  req<LessonContent & { has_material: boolean }>(
+    `/teach/lessons?user_id=${userId}&concept_id=${conceptId}`, { signal },
+  );
 export interface PlanEntry {
   concept_id: number;
   name: string;

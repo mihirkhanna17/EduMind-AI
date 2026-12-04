@@ -1,65 +1,58 @@
 import katex from "katex";
 
-/** Minimal markdown → HTML for lesson/chat content, with LaTeX support.
- * Math is rendered first and stashed behind placeholder tokens so HTML
- * escaping never mangles KaTeX output. Supports \( \), \[ \], $$ $$. */
-const HOLE = "%%MATHHOLE";
+function escapeHtml(value: string): string {
+  return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
 
-export function mdToHtml(md: string): string {
-  const holes: string[] = [];
-  const stash = (html: string) => {
-    holes.push(html);
-    return `${HOLE}${holes.length - 1}%%`;
+/** Render lesson/chat Markdown with inline and display LaTeX. */
+export function mdToHtml(md: string, citationCount = 0): string {
+  const fragments: string[] = [];
+  const stash = (html: string, block = false) => {
+    const index = fragments.push(html) - 1;
+    const token = "\0" + (block ? "BLOCK" : "INLINE") + index + "\0";
+    return block ? "\n\n" + token + "\n\n" : token;
   };
-  const math = (tex: string, display: boolean) => {
+
+  // Consume code and escaped dollars before looking for math delimiters.
+  const protectedText = /(^ {0,3}\x60{3,}[^\n]*\n([\s\S]*?)(?:^ {0,3}\x60{3,}[ \t]*(?=\n|$)|(?![\s\S])))|(\x60[^\x60\n]+\x60)|(\\\$)|\\\[([\s\S]+?)\\\]|\$\$([\s\S]+?)\$\$|\\\(([^\n]+?)\\\)|\$(?![\s$])((?:\\.|[^\\$\n\x60])+?)(?<!\s)\$(?![\d$])/gm;
+  const markdown = md.replace(/\r\n?/g, "\n").replaceAll("\0", "\uFFFD");
+  let s = escapeHtml(markdown.replace(protectedText, (match, fence, codeBlock, code, escapedDollar, bracket, dollars, paren, inline) => {
+    if (fence) return stash("<pre><code>" + escapeHtml(codeBlock) + "</code></pre>", true);
+    if (code) return stash("<code>" + escapeHtml(code.slice(1, -1)) + "</code>");
+    if (escapedDollar) return stash("$");
+    const display = bracket ?? dollars;
+    const tex = display ?? paren ?? inline;
     try {
-      return stash(katex.renderToString(tex, { displayMode: display, throwOnError: false }));
+      return stash(katex.renderToString(tex, { displayMode: display !== undefined, throwOnError: true }), display !== undefined);
     } catch {
-      return tex;
+      return stash(escapeHtml(match), display !== undefined);
     }
-  };
+  }));
 
-  let s = md
-    .replace(/\\\[([\s\S]+?)\\\]/g, (_m, t) => math(t, true))
-    .replace(/\$\$([\s\S]+?)\$\$/g, (_m, t) => math(t, true))
-    .replace(/\\\((.+?)\\\)/g, (_m, t) => math(t, false));
-
-  s = s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-
-  // fenced code
-  s = s.replace(/```(\w*)\n([\s\S]*?)```/g, (_m, _lang, code) => `<pre><code>${code}</code></pre>`);
-  // headings
-  s = s.replace(/^### (.*)$/gm, "<h4>$1</h4>");
-  s = s.replace(/^## (.*)$/gm, "<h3>$1</h3>");
-  s = s.replace(/^# (.*)$/gm, "<h3>$1</h3>");
-  // bold / italic / inline code
+  s = s.replace(/^### (.*)$/gm, "<h4>$1</h4>\n");
+  s = s.replace(/^#{1,2} (.*)$/gm, "<h3>$1</h3>\n");
   s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
   s = s.replace(/(^|\W)\*([^*\n]+)\*(?=\W|$)/g, "$1<em>$2</em>");
-  s = s.replace(/`([^`\n]+)`/g, "<code>$1</code>");
-  // unordered lists
-  s = s.replace(/((?:^[-*] .*(?:\n|$))+)/gm, (m) => {
-    const items = m
-      .trim()
-      .split("\n")
-      .map((l) => `<li>${l.replace(/^[-*] /, "")}</li>`)
-      .join("");
-    return `<ul>${items}</ul>`;
-  });
-  // ordered lists
-  s = s.replace(/((?:^\d+\. .*(?:\n|$))+)/gm, (m) => {
-    const items = m
-      .trim()
-      .split("\n")
-      .map((l) => `<li>${l.replace(/^\d+\. /, "")}</li>`)
-      .join("");
-    return `<ol>${items}</ol>`;
-  });
-  // paragraphs
-  s = s
-    .split(/\n{2,}/)
-    .map((p) => (p.match(/^<(h3|h4|ul|ol|pre)/) ? p : `<p>${p.replace(/\n/g, "<br/>")}</p>`))
-    .join("");
+  if (citationCount) {
+    s = s.replace(/\[([1-9]\d*)\](?!\()/g, (match, number) => Number(number) <= citationCount
+      ? '<button type="button" class="inline-citation" data-citation="' + number + '" aria-label="Open source ' + number + '">' + match + "</button>"
+      : match);
+  }
 
-  // restore rendered math
-  return s.replace(/%%MATHHOLE(\d+)%%/g, (_m, i) => holes[Number(i)]);
+  function list(pattern: RegExp, itemPrefix: RegExp, tag: "ul" | "ol") {
+    s = s.replace(pattern, (match) => {
+      const items = match.trim().split("\n").map((line) => "<li>" + line.replace(itemPrefix, "") + "</li>");
+      return "\n\n<" + tag + ">" + items.join("") + "</" + tag + ">\n\n";
+    });
+  }
+  list(/(?:^[-*] .*(?:\n|$))+/gm, /^[-*] /, "ul");
+  list(/(?:^\d+\. .*(?:\n|$))+/gm, /^\d+\. /, "ol");
+
+  return s.split(/\n{2,}/)
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .map((part) => (/^(?:<(?:h3|h4|ul|ol)\b|\x00BLOCK\d+\x00$)/.test(part)
+      ? part : "<p>" + part.replace(/\n/g, "<br/>") + "</p>"))
+    .join("")
+    .replace(/\x00(?:BLOCK|INLINE)(\d+)\x00/g, (token, index) => fragments[Number(index)] ?? token);
 }

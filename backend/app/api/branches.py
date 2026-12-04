@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel
+from google.genai import errors
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -21,6 +22,8 @@ class OpenBranch(BaseModel):
     # Thread the student is currently on: "session-<id>" for the main lesson,
     # or another branch's thread_id when nesting.
     parent_thread_id: str | None = None
+    source_text: str | None = Field(default=None, max_length=1800)
+    source_reply: str | None = Field(default=None, max_length=12000)
 
 
 @router.post("")
@@ -36,9 +39,13 @@ async def open_branch(req: OpenBranch, request: Request, db: AsyncSession = Depe
             req.question,
             parent_thread,
             concept_id=req.concept_id,
+            source_text=req.source_text,
+            source_reply=req.source_reply,
         )
     except ValueError as e:
         raise HTTPException(404, str(e))
+    except errors.APIError as exc:
+        raise HTTPException(503, "The tutor is temporarily unavailable. Try opening the branch again.") from exc
 
 
 @router.delete("/{branch_id}")
@@ -65,6 +72,8 @@ async def continue_branch(
         )
     except ValueError as e:
         raise HTTPException(404, str(e))
+    except errors.APIError as exc:
+        raise HTTPException(503, "The tutor is temporarily unavailable. Try sending your question again.") from exc
 
 
 @router.get("")

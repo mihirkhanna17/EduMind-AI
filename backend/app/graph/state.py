@@ -11,6 +11,10 @@ class EdumindState(TypedDict, total=False):
     session_id: int
     twin_ref: int | None
     current_concept_id: int | None
+    current_subject: str | None
+    client_history: list[dict] | None
+    turn_history: list[dict]
+    lesson_context: str | None
     mode: Mode
     # Appended to by nodes; LangGraph merges with operator.add.
     message_history: Annotated[list[dict], operator.add]

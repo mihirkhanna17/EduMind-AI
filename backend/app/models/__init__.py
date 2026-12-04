@@ -1,6 +1,8 @@
 from app.models.tables import (
+    AuthSession,
     Branch,
     Concept,
+    ConceptMaterial,
     CropCache,
     Diagram,
     Document,
@@ -16,8 +18,10 @@ from app.models.tables import (
 )
 
 __all__ = [
+    "AuthSession",
     "Branch",
     "Concept",
+    "ConceptMaterial",
     "CropCache",
     "Diagram",
     "Document",

@@ -81,7 +81,7 @@ async def get_or_create_template(db: AsyncSession, subject: str) -> SubjectTempl
 
 async def merge_concepts_for_user(
     db: AsyncSession, user_id: int, subject: str, starter_concepts: list
-) -> list[Concept]:
+) -> tuple[list[Concept], dict[str, Concept]]:
     """Additive seeding: add concepts that don't exist yet (by name), resolving
     parents/prerequisites against both new and existing concepts. Used by the
     document-roadmap flow to extend an already-seeded subject."""
@@ -113,8 +113,7 @@ async def merge_concepts_for_user(
         ]
         db.add(LearnerConceptState(user_id=user_id, concept_id=concept.id))
 
-    await db.commit()
-    return added
+    return added, by_name
 
 
 async def seed_concepts_for_user(

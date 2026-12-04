@@ -1,0 +1,28 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: edumind-postgres
+    environment:
+      POSTGRES_USER: edumind
+      POSTGRES_PASSWORD: edumind
+      POSTGRES_DB: edumind
+    ports:
+      - "5433:5432"
+    volumes:
+      - edumind_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U edumind"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # Optional for MVP — session state falls back to in-memory when unset.
+  redis:
+    image: redis:7-alpine
+    container_name: edumind-redis
+    ports:
+      - "6380:6379"
+    profiles: ["redis"]
+
+volumes:
+  edumind_pgdata:

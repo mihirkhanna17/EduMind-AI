@@ -9,6 +9,7 @@ from sqlalchemy import (
     Float,
     ForeignKey,
     Integer,
+    LargeBinary,
     String,
     Text,
     UniqueConstraint,
@@ -33,6 +34,14 @@ class User(Base):
     )
 
     profile: Mapped[LearnerProfile | None] = relationship(back_populates="user")
+
+
+class AuthSession(Base):
+    __tablename__ = "auth_sessions"
+
+    token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
 class LearnerProfile(Base):
@@ -108,6 +117,8 @@ class LessonBlock(Base):
     )
     type: Mapped[str] = mapped_column(String(40))  # intuition|analogy|theory|example|counter_example|question|summary
     content: Mapped[str] = mapped_column(Text)
+    generation_id: Mapped[str | None] = mapped_column(String(32))
+    source_chunk_ids: Mapped[list[int] | None] = mapped_column(ARRAY(Integer))
     parent_block_id: Mapped[int | None] = mapped_column(
         ForeignKey("lesson_blocks.id", ondelete="CASCADE")
     )
@@ -138,11 +149,17 @@ class Branch(Base):
 
 class Document(Base):
     __tablename__ = "documents"
+    __table_args__ = (UniqueConstraint("user_id", "subject", "content_hash", name="uq_document_upload"),)
 
     id: Mapped[int] = mapped_column(primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
     filename: Mapped[str] = mapped_column(String(512))
-    source_type: Mapped[str] = mapped_column(String(20))  # pdf|pptx|image
+    source_type: Mapped[str] = mapped_column(String(20))  # pdf|pptx|ppt|image
+    subject: Mapped[str | None] = mapped_column(String(120))
+    content_hash: Mapped[str | None] = mapped_column(String(64))
+    page_count: Mapped[int | None] = mapped_column(Integer)
+    original_data: Mapped[bytes | None] = mapped_column(LargeBinary, deferred=True)
+    preview_pdf: Mapped[bytes | None] = mapped_column(LargeBinary, deferred=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
@@ -156,7 +173,17 @@ class DocumentChunk(Base):
         ForeignKey("documents.id", ondelete="CASCADE"), index=True
     )
     content: Mapped[str] = mapped_column(Text)
+    location: Mapped[int | None] = mapped_column(Integer)
     embedding: Mapped[list[float] | None] = mapped_column(Vector(settings.embedding_dim))
+
+
+class ConceptMaterial(Base):
+    __tablename__ = "concept_materials"
+
+    concept_id: Mapped[int] = mapped_column(ForeignKey("concepts.id", ondelete="CASCADE"), primary_key=True)
+    chunk_id: Mapped[int] = mapped_column(
+        ForeignKey("document_chunks.id", ondelete="CASCADE"), primary_key=True, index=True
+    )
 
 
 class Diagram(Base):

@@ -4,7 +4,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
-    poe_api_key: str = ""
+    gemini_api_key: str = ""
+    gemini_model: str = "gemini-3.5-flash-lite"
     database_url: str = "postgresql+psycopg://edumind:edumind@localhost:5433/edumind"
     redis_url: str = ""
     # comma-separated extra CORS origins for deployed frontends

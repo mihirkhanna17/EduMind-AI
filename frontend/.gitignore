@@ -1,0 +1,80 @@
+####################################################
+# Python Backend
+####################################################
+
+# Virtual Environment
+backend/.venv/
+backend/venv/
+backend/env/
+
+# Python cache
+backend/__pycache__/
+backend/**/*.py[cod]
+backend/.pytest_cache/
+backend/.mypy_cache/
+backend/.ruff_cache/
+
+# Coverage
+backend/.coverage
+backend/htmlcov/
+
+# Environment variables
+backend/.env
+backend/.env.*
+
+# Uploaded files (optional)
+backend/media/
+
+####################################################
+# Frontend (Next.js)
+####################################################
+
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+frontend/.turbo/
+
+####################################################
+# Environment Files
+####################################################
+
+.env
+.env.*
+!.env.example
+
+####################################################
+# Logs
+####################################################
+
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+####################################################
+# Build Files
+####################################################
+
+build/
+dist/
+
+####################################################
+# IDE
+####################################################
+
+.vscode/
+.idea/
+
+####################################################
+# OS Files
+####################################################
+
+.DS_Store
+Thumbs.db
+
+####################################################
+# Misc
+####################################################
+
+*.pem
+*.tsbuildinfo

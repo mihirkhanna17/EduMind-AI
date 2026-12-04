@@ -29,3 +29,26 @@ class SubjectTemplateData(BaseModel):
     subject: str
     starter_concepts: list[StarterConcept]
     onboarding_questions: list[OnboardingQuestion]
+
+
+class DiagramRegionData(BaseModel):
+    label: str
+    bbox: list[float] = Field(description="Four normalized coordinates in x, y, width, height order.")
+    description: str
+
+
+class GeneratedDiagramData(BaseModel):
+    svg: str
+    regions: list[DiagramRegionData]
+
+
+class TeachingSection(BaseModel):
+    title: str
+    purpose: str
+
+
+class TeachingPlan(BaseModel):
+    focus: str
+    approach: str
+    sections: list[TeachingSection]
+    next_step: str

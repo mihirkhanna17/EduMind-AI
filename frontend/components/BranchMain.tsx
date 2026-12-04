@@ -4,30 +4,37 @@ import { useEffect, useRef, useState } from "react";
 import { branchHistory, continueBranch } from "@/lib/api";
 import { mdToHtml } from "@/lib/markdown";
 import type { BranchInfo } from "@/lib/types";
+import TutorReply, { type ReplyBranch } from "./TutorReply";
 
 interface Props {
   branch: BranchInfo & { response?: string };
   onBack: () => void; // return to the lesson
+  onBranch: ReplyBranch;
 }
 
 /** A branch promoted to the main conversation — full-width thread with its
  * own input; the lesson is one click away and unchanged (separate thread). */
-export default function BranchMain({ branch, onBack }: Props) {
+export default function BranchMain({ branch, onBack, onBranch }: Props) {
   const [messages, setMessages] = useState<{ role: string; content: string }[]>([]);
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const scroller = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
+    let active = true;
     setMessages([
       { role: "user", content: branch.question },
       ...(branch.response ? [{ role: "bot", content: branch.response }] : []),
     ]);
     branchHistory(branch.branch_id)
       .then((r) => {
-        if (r.messages.length > 1) setMessages(r.messages);
+        if (active && r.messages.length > 1) {
+          setMessages((current) => current.length <= 2 ? r.messages : current);
+        }
       })
       .catch(() => {});
+    return () => { active = false; };
   }, [branch.branch_id, branch.question, branch.response]);
 
   useEffect(() => {
@@ -38,11 +45,16 @@ export default function BranchMain({ branch, onBack }: Props) {
     const text = input.trim();
     if (!text || busy) return;
     setInput("");
+    setError(null);
     setMessages((m) => [...m, { role: "user", content: text }]);
     setBusy(true);
     try {
       const r = await continueBranch(branch.branch_id, text);
       setMessages((m) => [...m, { role: "bot", content: r.response }]);
+    } catch (err) {
+      setMessages((current) => current.slice(0, -1));
+      setInput((current) => current || text);
+      setError((err as Error).message);
     } finally {
       setBusy(false);
     }
@@ -68,7 +80,6 @@ export default function BranchMain({ branch, onBack }: Props) {
         {messages.map((m, i) => (
           <div
             key={i}
-            className="markdown"
             style={{
               alignSelf: m.role === "user" ? "flex-end" : "flex-start",
               maxWidth: "86%",
@@ -79,10 +90,16 @@ export default function BranchMain({ branch, onBack }: Props) {
               border: m.role === "user" ? "none" : "1px solid var(--border)",
               color: m.role === "user" ? "var(--accent-strong)" : "var(--ink-2)",
             }}
-            dangerouslySetInnerHTML={{ __html: mdToHtml(m.content) }}
-          />
+          >
+            {m.role === "bot" ? (
+              <TutorReply content={m.content} onBranch={onBranch} />
+            ) : (
+              <div className="markdown" dangerouslySetInnerHTML={{ __html: mdToHtml(m.content) }} />
+            )}
+          </div>
         ))}
         {busy && <div style={{ fontSize: 13, color: "var(--ink-3)" }}>thinking…</div>}
+        {error && <p role="alert" style={{ color: "var(--critical)", fontSize: 13 }}>{error}</p>}
       </div>
 
       <div style={{ display: "flex", gap: 8, padding: 14, borderTop: "1px solid var(--border)" }}>

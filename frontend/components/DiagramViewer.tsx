@@ -10,6 +10,13 @@ interface Props {
   onBranch?: (context: string) => void;
 }
 
+interface CropBox {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+}
+
 /** Interactive diagram: pre-segmented regions answer from cache, crop mode
  * lets the student box any area, ask about it, and branch into it. */
 export default function DiagramViewer({ diagram, onBranch }: Props) {
@@ -18,13 +25,15 @@ export default function DiagramViewer({ diagram, onBranch }: Props) {
   const [answerLabel, setAnswerLabel] = useState<string>("");
   const [question, setQuestion] = useState("");
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const [cropMode, setCropMode] = useState(false);
-  const [drag, setDrag] = useState<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
+  const [selection, setSelection] = useState<CropBox | null>(null);
+  const drag = useRef<CropBox | null>(null);
   const imgRef = useRef<HTMLDivElement>(null);
 
   const src = diagram.image_url.startsWith("/media/") ? `${API}${diagram.image_url}` : diagram.image_url;
 
-  function norm(e: React.MouseEvent) {
+  function norm(e: React.PointerEvent) {
     const r = imgRef.current!.getBoundingClientRect();
     return {
       x: Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)),
@@ -32,20 +41,30 @@ export default function DiagramViewer({ diagram, onBranch }: Props) {
     };
   }
 
-  async function finishCrop() {
-    if (!drag) return;
-    const x = Math.min(drag.x0, drag.x1);
-    const y = Math.min(drag.y0, drag.y1);
-    const w = Math.abs(drag.x1 - drag.x0);
-    const h = Math.abs(drag.y1 - drag.y0);
-    setDrag(null);
-    if (w < 0.03 || h < 0.03) return;
+  async function finishCrop(e: React.PointerEvent) {
+    const start = drag.current;
+    if (!start) return;
+    drag.current = null;
+    const p = norm(e);
+    const x = Math.min(start.x0, p.x);
+    const y = Math.min(start.y0, p.y);
+    const w = Math.abs(p.x - start.x0);
+    const h = Math.abs(p.y - start.y0);
+    if (w < 0.03 || h < 0.03) {
+      setSelection(null);
+      return;
+    }
+    setSelection({ ...start, x1: p.x, y1: p.y });
     setBusy(true);
+    setError(null);
+    setAnswer(null);
     setActive(null);
     setAnswerLabel("cropped area");
     try {
       const r = await cropAsk(diagram.diagram_id, [x, y, w, h]);
       setAnswer(`${r.cached ? "⚡ " : ""}${r.description}`);
+    } catch (e) {
+      setError((e as Error).message);
     } finally {
       setBusy(false);
       setCropMode(false);
@@ -55,10 +74,13 @@ export default function DiagramViewer({ diagram, onBranch }: Props) {
   async function ask() {
     if (!active || !question.trim()) return;
     setBusy(true);
+    setError(null);
     try {
       const r = await askRegion(diagram.diagram_id, active.label, question.trim());
       setAnswer(r.answer);
       setQuestion("");
+    } catch (e) {
+      setError((e as Error).message);
     } finally {
       setBusy(false);
     }
@@ -68,17 +90,28 @@ export default function DiagramViewer({ diagram, onBranch }: Props) {
     <div>
       <div
         ref={imgRef}
-        style={{ position: "relative", cursor: cropMode ? "crosshair" : "default", lineHeight: 0 }}
-        onMouseDown={(e) => {
-          if (cropMode || e.shiftKey) {
+        style={{ position: "relative", cursor: cropMode ? "crosshair" : "default", lineHeight: 0, touchAction: cropMode ? "none" : undefined }}
+        onPointerDown={(e) => {
+          if (!busy && e.button === 0 && (cropMode || e.shiftKey)) {
             e.preventDefault();
             const p = norm(e);
-            setDrag({ x0: p.x, y0: p.y, x1: p.x, y1: p.y });
+            const box = { x0: p.x, y0: p.y, x1: p.x, y1: p.y };
+            drag.current = box;
+            setSelection(box);
+            e.currentTarget.setPointerCapture(e.pointerId);
           }
         }}
-        onMouseMove={(e) => drag && setDrag({ ...drag, x1: norm(e).x, y1: norm(e).y })}
-        onMouseUp={finishCrop}
-        onMouseLeave={() => drag && finishCrop()}
+        onPointerMove={(e) => {
+          if (!drag.current) return;
+          const p = norm(e);
+          setSelection({ ...drag.current, x1: p.x, y1: p.y });
+        }}
+        onPointerUp={finishCrop}
+        onPointerCancel={() => {
+          if (!drag.current) return;
+          drag.current = null;
+          setSelection(null);
+        }}
       >
         {/* eslint-disable-next-line @next/next/no-img-element */}
         <img src={src} alt="diagram" style={{ width: "100%", display: "block", borderRadius: 8 }} draggable={false} />
@@ -96,21 +129,25 @@ export default function DiagramViewer({ diagram, onBranch }: Props) {
               strokeWidth="1.5"
               style={{ cursor: "pointer", pointerEvents: cropMode ? "none" : "auto" }}
               onClick={() => {
+                if (busy) return;
                 setActive(r);
+                setSelection(null);
+                setError(null);
                 setAnswerLabel(r.label);
                 setAnswer(r.description); /* cached — zero model calls */
               }}
             />
           ))}
-          {drag && (
+          {selection && (
             <rect
-              x={`${Math.min(drag.x0, drag.x1) * 100}%`}
-              y={`${Math.min(drag.y0, drag.y1) * 100}%`}
-              width={`${Math.abs(drag.x1 - drag.x0) * 100}%`}
-              height={`${Math.abs(drag.y1 - drag.y0) * 100}%`}
+              x={`${Math.min(selection.x0, selection.x1) * 100}%`}
+              y={`${Math.min(selection.y0, selection.y1) * 100}%`}
+              width={`${Math.abs(selection.x1 - selection.x0) * 100}%`}
+              height={`${Math.abs(selection.y1 - selection.y0) * 100}%`}
               fill="rgba(57,135,229,0.18)"
               stroke="var(--cyan)"
               strokeDasharray="4 3"
+              pointerEvents="none"
             />
           )}
         </svg>
@@ -120,6 +157,7 @@ export default function DiagramViewer({ diagram, onBranch }: Props) {
         <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 8 }}>
           <button
             className="btn"
+            disabled={busy}
             onClick={() => setCropMode((c) => !c)}
             style={{
               padding: "4px 12px",
@@ -137,6 +175,7 @@ export default function DiagramViewer({ diagram, onBranch }: Props) {
         </div>
 
         {busy && <div style={{ fontSize: 13, color: "var(--ink-2)" }}>Looking…</div>}
+        {error && <p role="alert" style={{ fontSize: 13, color: "var(--critical)" }}>{error}</p>}
 
         {answer && !busy && (
           <div className="card" style={{ padding: "10px 12px", background: "var(--surface-2)" }}>

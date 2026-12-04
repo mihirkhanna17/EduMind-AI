@@ -3,14 +3,13 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
+import CourseMaterials from "@/components/CourseMaterials";
 import {
   addConcept,
   fetchGraph,
-  generateRoadmap,
   getProfile,
   listSessions,
   updateProfile,
-  uploadDocument,
   type ProfileData,
   type SessionInfo,
 } from "@/lib/api";
@@ -18,6 +17,7 @@ import { loadSubject, loadUser, saveSubject } from "@/lib/session";
 import type { GraphNode, User } from "@/lib/types";
 
 const LEARNING_STYLES = [
+  "Adapt to the topic",
   "Intuition first, math later",
   "Theory first, examples after",
   "Real-world examples and analogies",
@@ -48,8 +48,6 @@ export default function ProfilePage() {
   const [concepts, setConcepts] = useState<GraphNode[]>([]);
   const [topicMsg, setTopicMsg] = useState<string | null>(null);
   const [apiError, setApiError] = useState<string | null>(null);
-  const [materialBusy, setMaterialBusy] = useState<string | null>(null);
-  const [materialMsg, setMaterialMsg] = useState<string | null>(null);
   const [activeSubject, setActiveSubject] = useState<string | null>(null);
 
   useEffect(() => {
@@ -70,6 +68,12 @@ export default function ProfilePage() {
     if (subj) fetchGraph(u.id, subj).then((g) => setConcepts(g.nodes)).catch(() => {});
   }, [router]);
 
+  useEffect(() => {
+    if (profile && activeSubject && window.location.hash === "#study-material") {
+      document.getElementById("study-material")?.scrollIntoView();
+    }
+  }, [profile, activeSubject]);
+
   async function save() {
     if (!user) return;
     await updateProfile(user.id, {
@@ -79,29 +83,6 @@ export default function ProfilePage() {
     });
     setSaved(true);
     setTimeout(() => setSaved(false), 2000);
-  }
-
-  async function onMaterialUpload(e: React.ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
-    if (!file || !user || !activeSubject) return;
-    setMaterialMsg(null);
-    setMaterialBusy("Uploading & indexing…");
-    try {
-      const doc = await uploadDocument(user.id, file);
-      setMaterialBusy("Reading it and drafting your roadmap…");
-      const roadmap = await generateRoadmap(user.id, doc.document_id, activeSubject);
-      setMaterialMsg(
-        `✓ "${doc.filename}" indexed. Added ${roadmap.added_concepts.length} concepts to your ${activeSubject} canvas` +
-          (roadmap.skipped_existing ? ` (${roadmap.skipped_existing} already there)` : "") +
-          ". Lessons will now teach from this material."
-      );
-      fetchGraph(user.id, activeSubject).then((g) => setConcepts(g.nodes)).catch(() => {});
-    } catch (err) {
-      setMaterialMsg(`⚠ ${(err as Error).message}`);
-    } finally {
-      setMaterialBusy(null);
-      e.target.value = "";
-    }
   }
 
   async function submitTopic() {
@@ -186,21 +167,18 @@ export default function ProfilePage() {
       </Section>
 
       {activeSubject && (
-        <Section title={`Study material for ${activeSubject}`}>
-          <p style={{ fontSize: 13.5, color: "var(--ink-2)", marginTop: 0 }}>
-            Upload your syllabus, notes, or slides (PDF / PPTX). Edumind builds a roadmap of
-            concepts from it and grounds every lesson in your own material.
-          </p>
-          <label className="btn btn-primary" style={{ cursor: "pointer" }}>
-            {materialBusy ?? "Upload material → generate roadmap"}
-            <input type="file" accept=".pdf,.pptx" hidden onChange={onMaterialUpload} disabled={!!materialBusy} />
-          </label>
-          {materialMsg && (
-            <p style={{ fontSize: 13, marginTop: 10, color: materialMsg.startsWith("✓") ? "#0ca30c" : "var(--critical)" }}>
-              {materialMsg}
-            </p>
-          )}
-        </Section>
+        <div id="study-material">
+          <Section title="Study material">
+            <CourseMaterials
+              key={activeSubject}
+              userId={user.id}
+              subject={activeSubject}
+              onTopicsChanged={() => {
+                fetchGraph(user.id, activeSubject).then((graph) => setConcepts(graph.nodes)).catch(() => {});
+              }}
+            />
+          </Section>
+        </div>
       )}
 
       {activeSubject && (

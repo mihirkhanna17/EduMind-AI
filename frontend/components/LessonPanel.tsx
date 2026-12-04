@@ -16,11 +16,13 @@ import {
   type VisualSuggestion,
 } from "@/lib/api";
 import { mdToHtml } from "@/lib/markdown";
-import type { Diagram, LessonBlock } from "@/lib/types";
+import type { Diagram, LessonBlock, MaterialSource } from "@/lib/types";
 import type { PlacedNode } from "./canvas/layout";
 import type { PanelItem } from "./SidePanel";
 import AssessmentPanel from "./AssessmentPanel";
 import DiagramViewer from "./DiagramViewer";
+import MaterialReader from "./MaterialReader";
+import TutorReply from "./TutorReply";
 
 const BLOCK_LABELS: Record<string, string> = {
   intuition: "Intuition",
@@ -59,20 +61,24 @@ export default function LessonPanel({
 }: Props) {
   const [tab, setTab] = useState<"lesson" | "quiz">("lesson");
   const [blocks, setBlocks] = useState<LessonBlock[]>([]);
+  const [sources, setSources] = useState<MaterialSource[]>([]);
+  const [readerSource, setReaderSource] = useState<MaterialSource | null>(null);
+  const [hasMaterial, setHasMaterial] = useState(false);
+  const [lessonError, setLessonError] = useState<string | null>(null);
   const [restored, setRestored] = useState(false);
   const [streamText, setStreamText] = useState("");
   const [streaming, setStreaming] = useState(false);
-  const [branchFor, setBranchFor] = useState<number | null>(null);
-  const [branchQ, setBranchQ] = useState("");
   const [visualQ, setVisualQ] = useState("");
   const [visualOpen, setVisualOpen] = useState(false);
-  const [chatLog, setChatLog] = useState<{ role: string; content: string }[]>([]);
+  const [chatLog, setChatLog] = useState<{ role: "user" | "bot"; content: string }[]>([]);
+  const [sendingChat, setSendingChat] = useState(false);
   const [chatInput, setChatInput] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [plan, setPlan] = useState<PlanEntry[]>([]);
   const [visualSuggestion, setVisualSuggestion] = useState<VisualSuggestion | null>(null);
   const [inlineDiagrams, setInlineDiagrams] = useState<Diagram[]>([]);
   const pendingTeach = useRef(false);
+  const lessonRequest = useRef<AbortController | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const chatEnd = useRef<HTMLDivElement>(null);
   const chatKey = `edumind.chat.${userId}.${subject}`;
@@ -82,14 +88,14 @@ export default function LessonPanel({
   useEffect(() => {
     try {
       const saved = localStorage.getItem(chatKey);
-      if (saved) setChatLog(JSON.parse(saved));
-    } catch {}
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+      const parsed = saved ? JSON.parse(saved) : [];
+      setChatLog(Array.isArray(parsed) ? parsed.filter(
+        (message) => message && (message.role === "user" || message.role === "bot") && typeof message.content === "string",
+      ) : []);
+    } catch {
+      setChatLog([]);
+    }
   }, [chatKey]);
-
-  useEffect(() => {
-    if (chatLog.length) localStorage.setItem(chatKey, JSON.stringify(chatLog.slice(-60)));
-  }, [chatLog, chatKey]);
 
   const refreshPlan = useCallback(() => {
     getPlan(userId, subject).then((r) => setPlan(r.plan)).catch(() => {});
@@ -101,19 +107,31 @@ export default function LessonPanel({
   // or auto-teach if the "Continue" flow queued it.
   useEffect(() => {
     setBlocks([]);
+    setSources([]);
+    setHasMaterial(false);
+    setLessonError(null);
+    setStreaming(false);
     setRestored(false);
-    setBranchFor(null);
     setInlineDiagrams([]);
     setVisualSuggestion(null);
     onBlocksReady(null);
     if (!concept) return;
+    const cancel = () => {
+      lessonRequest.current?.abort();
+      lessonRequest.current = null;
+    };
     if (pendingTeach.current) {
       pendingTeach.current = false;
       void teach(concept.id);
-      return;
+      return cancel;
     }
-    getStoredLesson(userId, concept.id)
+    const request = new AbortController();
+    lessonRequest.current = request;
+    getStoredLesson(userId, concept.id, request.signal)
       .then((r) => {
+        if (request.signal.aborted) return;
+        setHasMaterial(r.has_material);
+        setSources(r.sources);
         if (r.blocks.length) {
           setBlocks(r.blocks);
           setRestored(true);
@@ -121,59 +139,76 @@ export default function LessonPanel({
         }
       })
       .catch(() => {});
+    return cancel;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [concept?.id]);
+  }, [concept?.id, userId, sessionId]);
 
   useEffect(() => {
     chatEnd.current?.scrollIntoView({ behavior: "smooth" });
-  }, [chatLog, busy]);
+  }, [chatLog, sendingChat]);
 
-  async function teach(conceptId?: number) {
+  async function teach(conceptId?: number, refresh = false) {
     const id = conceptId ?? concept?.id;
-    if (!id || streaming) return;
+    if (!id) return;
+    lessonRequest.current?.abort();
+    const request = new AbortController();
+    lessonRequest.current = request;
     setBlocks([]);
+    setSources([]);
+    setLessonError(null);
     setRestored(false);
     setStreamText("");
     setVisualSuggestion(null);
+    onBlocksReady(null);
     setStreaming(true);
     try {
       const done = await streamLesson(
         userId,
         sessionId,
         id,
-        (text, replace) => setStreamText((prev) => (replace ? text : prev + text)),
+        (text, replace) => {
+          if (!request.signal.aborted) setStreamText((prev) => (replace ? text : prev + text));
+        },
         (suggestion) => {
+          if (request.signal.aborted) return;
           // the agent judges image & simulation independently — both can fire
           if (suggestion.image) {
-            void autoFetchDiagram(suggestion.image_query, id); // no asking — just show it
+            void autoFetchDiagram(suggestion.image_query, id, request.signal);
           }
           if (suggestion.simulation) {
             setVisualSuggestion(suggestion); // simulations are heavier → one-click chip
           }
-        }
+        },
+        request.signal,
+        refresh,
       );
-      setBlocks(done);
+      if (request.signal.aborted) return;
+      setBlocks(done.blocks);
+      setSources(done.sources);
+      setHasMaterial(done.sources.length > 0);
       setStreamText("");
-      if (done.length) onBlocksReady(done[0].id);
+      if (done.blocks.length) onBlocksReady(done.blocks[0].id);
       onGraphChanged();
       refreshPlan();
     } catch (e) {
-      setStreamText(`⚠ ${(e as Error).message}`);
+      if (!request.signal.aborted) setLessonError((e as Error).message);
     } finally {
-      setStreaming(false);
+      if (!request.signal.aborted) setStreaming(false);
     }
   }
 
   /* auto-sourced visual: try a real web image, fall back to drawing a schematic */
-  async function autoFetchDiagram(query: string, conceptId: number) {
+  async function autoFetchDiagram(query: string, conceptId: number, signal: AbortSignal) {
     setBusy("visual");
     try {
       let d: Diagram;
       try {
         d = await fetchWebImage(query, conceptId);
       } catch {
+        if (signal.aborted) return;
         d = await generateDiagram(query, conceptId);
       }
+      if (signal.aborted) return;
       setInlineDiagrams((ds) => [...ds, d]); // straight into the main chat
       onSpawnExtra({ kind: "diagram", conceptId, diagram: d }); // and the workspace
     } catch {
@@ -208,44 +243,36 @@ export default function LessonPanel({
   }
 
   function teachByName(name: string) {
+    if (concept?.name.toLowerCase() === name.toLowerCase()) {
+      void teach(concept.id);
+      return;
+    }
     pendingTeach.current = true;
     onSelectConceptByName(name);
   }
 
-  /* select text inside a block → prefill a branch question about it */
-  function captureSelection(block: LessonBlock) {
-    const sel = window.getSelection()?.toString().trim();
-    if (sel && sel.length > 3) {
-      setBranchFor(block.id);
-      setBranchQ(`About “${sel.slice(0, 140)}” — `);
-    }
-  }
-
-  async function submitBranch(block: LessonBlock) {
-    const question = branchQ.trim();
-    if (!question) return;
-    setBusy("branch");
-    try {
-      const r = await openBranch({
-        user_id: userId,
-        session_id: sessionId,
-        parent_block_id: block.id,
-        question,
-      });
-      onSpawnExtra({ kind: "branch", conceptId: concept?.id, branch: r });
-      setBranchFor(null);
-      setBranchQ("");
-    } finally {
-      setBusy(null);
-    }
+  async function branchFromReply(question: string, quote: string, reply: string, blockId?: number) {
+    const branch = await openBranch({
+      user_id: userId,
+      session_id: sessionId,
+      concept_id: concept?.id,
+      parent_block_id: blockId,
+      source_text: quote || undefined,
+      source_reply: blockId ? undefined : reply,
+      question,
+    });
+    onSpawnExtra({ kind: "branch", conceptId: concept?.id, branch });
   }
 
   async function simulate() {
     if (!concept) return;
     setBusy("sim");
+    setLessonError(null);
     try {
       const sim = await getSimulation(userId, concept.id);
       onSpawnExtra({ kind: "simulation", conceptId: concept.id, simulation: sim });
+    } catch (e) {
+      setLessonError((e as Error).message);
     } finally {
       setBusy(null);
     }
@@ -264,7 +291,7 @@ export default function LessonPanel({
       setVisualOpen(false);
       setVisualQ("");
     } catch (e) {
-      setChatLog((l) => [...l, { role: "bot", content: `⚠ ${(e as Error).message}` }]);
+      setLessonError((e as Error).message);
     } finally {
       setBusy(null);
     }
@@ -274,9 +301,12 @@ export default function LessonPanel({
     const file = e.target.files?.[0];
     if (!file) return;
     setBusy("visual");
+    setLessonError(null);
     try {
       const d = await uploadImage(file, concept?.id);
       onSpawnExtra({ kind: "diagram", conceptId: concept?.id, diagram: d });
+    } catch (err) {
+      setLessonError((err as Error).message);
     } finally {
       setBusy(null);
       e.target.value = "";
@@ -285,23 +315,33 @@ export default function LessonPanel({
 
   async function sendChat() {
     const text = chatInput.trim();
-    if (!text || busy === "chat") return;
+    if (!text || sendingChat) return;
+    const pending = [...chatLog, { role: "user" as const, content: text }];
     setChatInput("");
-    setChatLog((l) => [...l, { role: "user", content: text }]);
-    setBusy("chat");
+    setChatLog(pending);
+    setSendingChat(true);
+    setLessonError(null);
     try {
-      const r = await chat({
+      const result = await chat({
         user_id: userId,
         session_id: sessionId,
+        subject,
         message: text,
         concept_id: concept?.id ?? null,
+        history: chatLog.slice(-10).map((message) => ({ ...message, content: message.content.slice(-24000) })),
+        lesson_context: blocks.map((block) => block.content).join("\n\n").slice(0, 16000),
       });
-      setChatLog((l) => [...l, { role: "bot", content: r.response }]);
-      if (["assess", "revise", "end_session"].includes(r.mode)) onGraphChanged();
+      const next = [...pending, { role: "bot" as const, content: result.response }].slice(-60);
+      setChatLog(next);
+      try { localStorage.setItem(chatKey, JSON.stringify(next)); } catch {}
+      if (result.mode === "assess") setTab("quiz");
+      if (["assess", "revise", "end_session"].includes(result.mode)) onGraphChanged();
     } catch (e) {
-      setChatLog((l) => [...l, { role: "bot", content: `⚠ ${(e as Error).message}` }]);
+      setChatLog(chatLog);
+      setChatInput((current) => current || text);
+      setLessonError((e as Error).message);
     } finally {
-      setBusy(null);
+      setSendingChat(false);
     }
   }
 
@@ -400,12 +440,12 @@ export default function LessonPanel({
                 <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 12 }}>
                   <button
                     className="btn btn-primary"
-                    onClick={() => teach()}
+                    onClick={() => teach(undefined, blocks.length > 0)}
                     disabled={streaming}
                     title={blocks.length ? "Generate a brand-new lesson for this topic" : undefined}
                     style={{ fontSize: 13 }}
                   >
-                    {streaming ? "Teaching…" : blocks.length ? "↻ Start fresh" : "Teach me this"}
+                    {streaming ? "Teaching…" : blocks.length ? "↻ Start fresh" : hasMaterial ? "Teach from my materials" : "Teach me this"}
                   </button>
                   <button className="btn" onClick={simulate} disabled={busy === "sim"} style={{ fontSize: 13 }}>
                     {busy === "sim" ? "Building…" : "⚙ Simulate"}
@@ -414,6 +454,24 @@ export default function LessonPanel({
                     ◫ Visualize
                   </button>
                 </div>
+
+
+                {sources.length > 0 && (
+                  <div className="card" style={{ padding: "12px 14px", marginBottom: 12, fontSize: 13 }}>
+                    <h3 style={{ fontSize: 14, margin: "0 0 6px" }}>Course material used</h3>
+                    {sources.map((source, index) => (
+                      <button key={source.chunk_id} type="button" className="material-citation"
+                        onClick={() => setReaderSource(source)}>
+                        [{index + 1}] {source.filename}
+                        {source.location !== null && ` · ${source.source_type === "pdf" ? "Page" : "Slide"} ${source.location}`}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                {readerSource && (
+                  <MaterialReader documentId={readerSource.document_id} filename={readerSource.filename}
+                    initialPage={readerSource.location ?? 1} onClose={() => setReaderSource(null)} />
+                )}
 
                 <AnimatePresence>
                   {visualOpen && (
@@ -459,9 +517,8 @@ export default function LessonPanel({
                 )}
 
                 {streaming && (
-                  <div className="card" style={{ padding: 14, fontSize: 13, color: "var(--ink-2)", whiteSpace: "pre-wrap", fontFamily: "var(--mono)", maxHeight: 300, overflowY: "auto" }}>
-                    {streamText || "Thinking about the best way to teach you this…"}
-                  </div>
+                  <div className="card markdown" style={{ padding: 14, fontSize: 14, color: "var(--ink-2)", maxHeight: 300, overflowY: "auto" }}
+                    dangerouslySetInnerHTML={{ __html: mdToHtml(streamText.replace(/<<<\s*section_\d+\s*>>>/g, "") || "Planning your lesson…") }} />
                 )}
 
                 {!streaming &&
@@ -474,50 +531,14 @@ export default function LessonPanel({
                       className="card"
                       style={{ padding: "14px 16px", marginBottom: 10, position: "relative" }}
                     >
-                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
-                        <span style={{ fontSize: 11, fontWeight: 700, letterSpacing: "0.09em", textTransform: "uppercase", color: b.type === "interactive_question" ? "var(--accent-strong)" : "var(--ink-3)" }}>
+                      {b.type !== "section" && (
+                        <div style={{ fontSize: 11, fontWeight: 700, color: "var(--ink-3)", marginBottom: 6 }}>
                           {BLOCK_LABELS[b.type] ?? b.type}
-                        </span>
-                        <button
-                          className="btn btn-ghost"
-                          title="Branch off — or select any text in this block to ask about it"
-                          onClick={() => setBranchFor(branchFor === b.id ? null : b.id)}
-                          style={{ padding: "2px 8px", fontSize: 12 }}
-                        >
-                          ⑂ ask
-                        </button>
-                      </div>
-                      <div
-                        className="markdown"
-                        onMouseUp={() => captureSelection(b)}
-                        style={{ fontSize: 14, color: "var(--ink-2)" }}
-                        dangerouslySetInnerHTML={{ __html: mdToHtml(b.content) }}
-                      />
-                      <AnimatePresence>
-                        {branchFor === b.id && (
-                          <motion.div
-                            initial={{ opacity: 0, height: 0 }}
-                            animate={{ opacity: 1, height: "auto" }}
-                            exit={{ opacity: 0, height: 0 }}
-                            style={{ overflow: "hidden" }}
-                          >
-                            <div style={{ display: "flex", gap: 6, marginTop: 10 }}>
-                              <input
-                                className="input"
-                                autoFocus
-                                placeholder="Wait — why…?  (tip: select text above to quote it)"
-                                value={branchQ}
-                                onChange={(e) => setBranchQ(e.target.value)}
-                                onKeyDown={(e) => e.key === "Enter" && submitBranch(b)}
-                                style={{ fontSize: 13, padding: "7px 10px" }}
-                              />
-                              <button className="btn btn-primary" disabled={busy === "branch" || !branchQ.trim()} onClick={() => submitBranch(b)} style={{ padding: "7px 12px", fontSize: 13 }}>
-                                {busy === "branch" ? "…" : "⑂"}
-                              </button>
-                            </div>
-                          </motion.div>
-                        )}
-                      </AnimatePresence>
+                        </div>
+                      )}
+                      <TutorReply content={b.content} style={{ fontSize: 14, color: "var(--ink-2)" }}
+                        citationCount={sources.length} onCitation={(index) => setReaderSource(sources[index] ?? null)}
+                        onBranch={(question, quote, reply) => branchFromReply(question, quote, reply, b.id)} />
                     </motion.div>
                   ))}
 
@@ -588,26 +609,28 @@ export default function LessonPanel({
               </>
             )}
 
+            {lessonError && <p role="alert" style={{ color: "var(--critical)", fontSize: 13 }}>{lessonError}</p>}
             {/* chat transcript */}
             {chatLog.length > 0 && (
               <div style={{ marginTop: 14, display: "flex", flexDirection: "column", gap: 8 }}>
-                {chatLog.map((m, i) => (
-                  <div
-                    key={i}
-                    style={{
-                      alignSelf: m.role === "user" ? "flex-end" : "flex-start",
-                      maxWidth: "92%",
-                      padding: "8px 12px",
-                      borderRadius: 10,
-                      fontSize: 13.5,
-                      background: m.role === "user" ? "var(--accent-dim)" : "var(--surface-2)",
-                      color: m.role === "user" ? "var(--accent-strong)" : "var(--ink-2)",
-                    }}
-                    className="markdown"
-                    dangerouslySetInnerHTML={{ __html: mdToHtml(m.content) }}
-                  />
+                {chatLog.map((message, index) => (
+                  <div key={index} style={{
+                    alignSelf: message.role === "user" ? "flex-end" : "flex-start",
+                    maxWidth: "92%",
+                    padding: "8px 12px",
+                    borderRadius: 10,
+                    fontSize: 13.5,
+                    background: message.role === "user" ? "var(--accent-dim)" : "var(--surface-2)",
+                    color: message.role === "user" ? "var(--accent-strong)" : "var(--ink-2)",
+                  }}>
+                    {message.role === "bot" ? (
+                      <TutorReply content={message.content} onBranch={branchFromReply} />
+                    ) : (
+                      <div className="markdown" dangerouslySetInnerHTML={{ __html: mdToHtml(message.content) }} />
+                    )}
+                  </div>
                 ))}
-                {busy === "chat" && <div style={{ fontSize: 12.5, color: "var(--ink-3)" }}>thinking…</div>}
+                {sendingChat && <div role="status" style={{ fontSize: 12.5, color: "var(--ink-3)" }}>Working through your question?</div>}
                 <div ref={chatEnd} />
               </div>
             )}
@@ -624,7 +647,7 @@ export default function LessonPanel({
           onChange={(e) => setChatInput(e.target.value)}
           onKeyDown={(e) => e.key === "Enter" && sendChat()}
         />
-        <button className="btn btn-primary" onClick={sendChat} disabled={busy === "chat" || !chatInput.trim()}>
+        <button className="btn btn-primary" onClick={sendChat} disabled={sendingChat || !chatInput.trim()}>
           ↑
         </button>
       </div>

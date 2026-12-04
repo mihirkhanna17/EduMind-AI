@@ -13,28 +13,25 @@ import uuid
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models import Branch, LessonBlock
+from app.models import Branch, LessonBlock, Session
 from app.models.router import Task, call_model
 
-_BRANCH_PROMPT = """A student paused a lesson to ask a side-question about one specific part.
-
-The lesson block they clicked ({block_type}):
-{block_content}
-
-Recent conversation:
-{history}
-
-Their side-question: {question}
-
-Answer the side-question directly and concisely in markdown. Stay on this
-sub-topic — do not re-teach the whole lesson. End by checking the question is
-resolved (one short line)."""
+from app.services.lesson_planning import conversation_context, planned_teaching_messages, read_learner_context
 
 
-def _history_tail(state_values: dict, limit: int = 6) -> str:
-    history = state_values.get("message_history") or []
-    tail = history[-limit:]
-    return "\n".join(f"{m['role']}: {m['content'][:400]}" for m in tail) or "(start of session)"
+async def _teach_branch(
+    db: AsyncSession, user_id: int | None, concept_id: int | None, question: str,
+    history: list[dict], context: str, selected_text: str | None = None,
+) -> str:
+    _, learner = await read_learner_context(db, user_id, concept_id) if user_id is not None else (None, {})
+    _, messages = await planned_teaching_messages({
+        "request": question,
+        "learner": learner,
+        "conversation": conversation_context(history),
+        "branch_origin": context,
+        "selected_text": selected_text,
+    })
+    return await call_model(Task.teach_concept, messages)
 
 
 async def open_branch(
@@ -46,64 +43,53 @@ async def open_branch(
     question: str,
     parent_thread_id: str,
     concept_id: int | None = None,
+    *,
+    source_text: str | None = None,
+    source_reply: str | None = None,
 ) -> dict:
     """Anchored branch (parent_block_id set) or a free-form 'new chat' under a
     concept (parent_block_id None + concept_id set)."""
+    session = await db.get(Session, session_id)
+    if not session or session.user_id != user_id:
+        raise ValueError("Learning session not found.")
     block = None
     if parent_block_id is not None:
         block = await db.get(LessonBlock, parent_block_id)
-        if block is None:
+        parent_session = await db.get(Session, block.session_id) if block else None
+        if not parent_session or parent_session.user_id != user_id:
             raise ValueError(f"Lesson block {parent_block_id} not found")
 
     parent_cfg = {"configurable": {"thread_id": parent_thread_id}}
     parent_state = await graph.aget_state(parent_cfg)
     parent_values = dict(parent_state.values) if parent_state and parent_state.values else {}
+    if parent_values.get("user_id") not in (None, user_id):
+        raise ValueError("Parent conversation not found.")
 
     thread_id = f"branch-{uuid.uuid4().hex[:12]}"
     branch_cfg = {"configurable": {"thread_id": thread_id}}
 
     anchor_concept_id = block.concept_id if block else concept_id
 
-    # Fork: copy the parent checkpoint into the new thread. message_history is
-    # an add-reducer; the branch thread is empty, so this write copies it whole.
+    parent_history = list(parent_values.get("message_history") or [])
+    context = source_reply or (block.content if block else parent_values.get("retrieved_context")) or ""
+    answer = await _teach_branch(
+        db, user_id, anchor_concept_id, question, parent_history, context, source_text,
+    )
+    branch_question = f'About ?{source_text}? ? {question}' if source_text else question
     seed = {
         "user_id": user_id,
         "session_id": session_id,
         "current_concept_id": anchor_concept_id,
         "mode": "branch",
-        "message_history": list(parent_values.get("message_history") or []),
+        "retrieved_context": context,
+        "message_history": parent_history,
     }
     await graph.aupdate_state(branch_cfg, seed, as_node="__start__")
-
-    if block is not None:
-        prompt = _BRANCH_PROMPT.format(
-            block_type=block.type,
-            block_content=block.content,
-            history=_history_tail(parent_values),
-            question=question,
-        )
-    else:
-        concept_name = ""
-        if anchor_concept_id:
-            from app.models import Concept
-
-            concept = await db.get(Concept, anchor_concept_id)
-            concept_name = concept.name if concept else ""
-        prompt = (
-            f"A student opened a fresh conversation while studying"
-            f"{f' {concept_name!r}' if concept_name else ''}.\n"
-            f"Recent context:\n{_history_tail(parent_values)}\n\n"
-            f"Their message: {question}\n\n"
-            "Reply as a great tutor in markdown — answer exactly what they asked, "
-            "concise, and end with one short check-in question."
-        )
-
-    answer = await call_model(Task.teach_concept, [{"role": "user", "content": prompt}])
 
     branch = Branch(
         parent_block_id=parent_block_id,
         concept_id=anchor_concept_id,
-        question=question,
+        question=branch_question,
         response=answer,
         thread_id=thread_id,
     )
@@ -115,7 +101,7 @@ async def open_branch(
         {
             "active_branch_id": branch.id,
             "message_history": [
-                {"role": "user", "content": question},
+                {"role": "user", "content": branch_question},
                 {"role": "bot", "content": answer},
             ],
         },
@@ -124,7 +110,7 @@ async def open_branch(
     return {
         "branch_id": branch.id,
         "thread_id": thread_id,
-        "question": question,
+        "question": branch_question,
         "response": answer,
     }
 
@@ -138,25 +124,27 @@ async def continue_branch(db: AsyncSession, graph, branch_id: int, message: str)
     state = await graph.aget_state(branch_cfg)
     values = dict(state.values) if state and state.values else {}
 
-    parent_block = await db.get(LessonBlock, branch.parent_block_id)
-    answer = await call_model(
-        Task.teach_concept,
-        [
-            {
-                "role": "user",
-                "content": _BRANCH_PROMPT.format(
-                    block_type=parent_block.type if parent_block else "lesson",
-                    block_content=parent_block.content if parent_block else "",
-                    history=_history_tail(values),
-                    question=message,
-                ),
-            }
-        ],
-    )
+    parent_block = await db.get(LessonBlock, branch.parent_block_id) if branch.parent_block_id else None
+    history = values.get("message_history") or []
+    owner = values.get("user_id")
+    if owner is None and parent_block:
+        session = await db.get(Session, parent_block.session_id)
+        owner = session.user_id if session else None
+    if owner is None and branch.concept_id is not None:
+        from app.models import Concept
+
+        concept = await db.get(Concept, branch.concept_id)
+        owner = concept.user_id if concept else None
+    if not history:
+        history = [{"role": "user", "content": branch.question}, {"role": "bot", "content": branch.response or ""}]
+    context = values.get("retrieved_context") or (parent_block.content if parent_block else "")
+    answer = await _teach_branch(db, owner, branch.concept_id, message, history, context)
+    replay = history if not values.get("message_history") else []
     await graph.aupdate_state(
         branch_cfg,
         {
-            "message_history": [
+            "user_id": owner,
+            "message_history": replay + [
                 {"role": "user", "content": message},
                 {"role": "bot", "content": answer},
             ]

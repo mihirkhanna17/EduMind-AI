@@ -2,6 +2,7 @@ export interface User {
   id: number;
   email: string;
   name: string;
+  access_token?: string;
 }
 
 export interface OnboardingQuestion {
@@ -30,6 +31,15 @@ export interface GraphEdge {
 export interface LessonBlock {
   id: number;
   type: string;
+  content: string;
+}
+
+export interface MaterialSource {
+  chunk_id: number;
+  document_id: number;
+  filename: string;
+  source_type: "pdf" | "ppt" | "pptx";
+  location: number | null;
   content: string;
 }
 

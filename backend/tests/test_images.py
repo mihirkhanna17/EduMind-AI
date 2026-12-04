@@ -1,9 +1,11 @@
 """Phase 9 verification: one-time segmentation, crop-cache hit behavior,
 region Q&A as text-only, generated diagrams needing zero vision calls."""
 
+import io
 import json
 
 import pytest
+from PIL import Image
 from sqlalchemy import select
 
 import app.services.images as images_svc
@@ -25,16 +27,19 @@ REGIONS_JSON = json.dumps(
     ]
 )
 
-GENERATED = """<<<svg>>>
-<svg viewBox="0 0 800 600"><rect x="100" y="100" width="200" height="100" fill="#4a90d9"/><text x="120" y="160">Client</text></svg>
-<<<regions>>>
-[{"label": "Client", "bbox": [0.125, 0.167, 0.25, 0.167], "description": "The initiating host."}]"""
+GENERATED = json.dumps({
+    "svg": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 600">'
+           '<rect x="100" y="100" width="200" height="100" fill="#4a90d9"/>'
+           '<text x="120" y="160">Client</text></svg>',
+    "regions": [{"label": "Client", "bbox": [0.125, 0.167, 0.25, 0.167], "description": "The initiating host."}],
+})
 
 
 def mock_vision(monkeypatch, reply, counter):
-    async def fake_vision(task, prompt, image_path=None, image_url=None):
+    async def fake_vision(task, prompt, **image):
         counter["vision"] += 1
         counter["last_prompt"] = prompt
+        counter["image"] = image
         return reply
 
     monkeypatch.setattr(images_svc, "call_model_vision", fake_vision)
@@ -86,9 +91,11 @@ async def test_region_question_is_text_only(monkeypatch):
 async def test_crop_cache_second_similar_crop_is_free(monkeypatch):
     counter = {"vision": 0, "text": 0}
     mock_vision(monkeypatch, REGIONS_JSON, counter)
+    source = io.BytesIO()
+    Image.new("RGB", (200, 100), "navy").save(source, "PNG")
 
     async with SessionLocal() as db:
-        diagram = await ingest_uploaded_image(db, "cell3.png", b"\x89PNG fake")
+        diagram = await ingest_uploaded_image(db, "cell3.png", source.getvalue())
         mock_vision(monkeypatch, "That area shows the rough endoplasmic reticulum.", counter)
 
         d1, cached1 = await describe_crop(db, diagram, [0.201, 0.302, 0.1, 0.1])
@@ -98,6 +105,10 @@ async def test_crop_cache_second_similar_crop_is_free(monkeypatch):
     assert cached1 is False and cached2 is True
     assert d1 == d2
     assert counter["vision"] == 2  # 1 ingest + 1 crop, not 3
+    assert counter["image"]["mime_type"] == "image/png"
+    with Image.open(io.BytesIO(counter["image"]["image_bytes"])) as cropped:
+        assert cropped.size == (20, 10)
+        assert cropped.getpixel((0, 0)) == (0, 0, 128)
 
     assert crop_cache_key(1, [0.201, 0.302, 0.1, 0.1]) == crop_cache_key(1, [0.2, 0.3, 0.1, 0.1])
     assert crop_cache_key(1, [0.2, 0.3, 0.1, 0.1]) != crop_cache_key(2, [0.2, 0.3, 0.1, 0.1])
@@ -119,6 +130,13 @@ async def test_generated_diagram_uses_zero_vision_calls(monkeypatch):
     assert diagram.regions[0]["label"] == "Client"
     svg_path = images_svc.MEDIA_DIR / diagram.image_url.split("/")[-1]
     assert svg_path.read_text(encoding="utf-8").startswith("<svg")
+
+    async with SessionLocal() as db:
+        _, cached = await describe_crop(db, diagram, [0.13, 0.18, 0.1, 0.1])
+    assert cached is False
+    assert counter["vision"] == 1
+    with Image.open(io.BytesIO(counter["image"]["image_bytes"])) as cropped:
+        assert cropped.size == (160, 120)
 
 
 @pytest.mark.asyncio

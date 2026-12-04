@@ -1,0 +1,25 @@
+# Render blueprint — deploys the FastAPI backend from this repo.
+# In the Render dashboard: New + → Blueprint → select this repo, then fill in
+# the env vars marked sync:false (Gemini key, SerpAPI key, Neon DATABASE_URL,
+# and your Netlify site URL).
+services:
+  - type: web
+    name: edumind-api
+    runtime: python
+    plan: free
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    # migrations run before every boot; app seeds subject templates on startup
+    startCommand: alembic upgrade head && python run.py
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.7
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: SERPAPI_KEY
+        sync: false
+      - key: DATABASE_URL
+        sync: false # Neon connection string, as postgresql+psycopg://...?sslmode=require
+      - key: FRONTEND_ORIGINS
+        sync: false # e.g. https://edumind-ai.netlify.app

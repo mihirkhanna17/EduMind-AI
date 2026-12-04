@@ -43,7 +43,11 @@ def mock_branch_answers(monkeypatch, answers):
         calls["prompts"].append(messages[0]["content"])
         return answers[len(calls["prompts"]) - 1]
 
+    async def fake_plan(context, **kwargs):
+        return None, [{"role": "user", "content": str(context)}]
+
     monkeypatch.setattr(branching_svc, "call_model", fake_call_model)
+    monkeypatch.setattr(branching_svc, "planned_teaching_messages", fake_plan)
     return calls
 
 
@@ -126,3 +130,20 @@ async def test_reentering_branch_resumes_and_nesting_inherits(monkeypatch):
     # branch-1 unaffected by the nested branch
     b1_msgs = [m["content"] for m in await branch_history(graph, b1["thread_id"])]
     assert b1_msgs == ["q1?", "First answer.", "but what about caches?", "Follow-up answer."]
+
+
+@pytest.mark.asyncio
+async def test_branch_from_selected_chat_text_without_a_lesson_block(monkeypatch):
+    calls = mock_branch_answers(monkeypatch, ["A worked calculation.", "The same example with another token."])
+    user_id, session_id, _ = await setup_lesson()
+    graph = build_graph()
+    async with SessionLocal() as db:
+        result = await open_branch(
+            db, graph, user_id, session_id, None, "Why multiply?",
+            f"session-{session_id}", source_text="query-key dot product",
+            source_reply="Compare two token vectors using a query-key dot product.",
+        )
+        await continue_branch(db, graph, result["branch_id"], "And for the third token?")
+    assert "query-key dot product" in result["question"]
+    assert "Compare two token vectors" in calls["prompts"][0] and "Why multiply?" in calls["prompts"][0]
+    assert "Compare two token vectors" in calls["prompts"][1] and "A worked calculation." in calls["prompts"][1]

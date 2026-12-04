@@ -70,7 +70,7 @@ async def test_snapshot_versions_and_single_batched_call(monkeypatch):
 @pytest.mark.asyncio
 async def test_failed_summary_still_snapshots_knowledge(monkeypatch):
     async def broken_call_model(task, messages):
-        raise RuntimeError("poe down")
+        raise RuntimeError("provider unavailable")
 
     monkeypatch.setattr(twin_svc, "call_model", broken_call_model)
     user_id, session_id, _ = await setup_user()

@@ -12,6 +12,10 @@ def mock_classifier(monkeypatch, reply: str):
         return reply
 
     monkeypatch.setattr(nodes, "call_model", fake_call_model)
+    async def fake_plan(context, **kwargs):
+        return None, [{"role": "user", "content": str(context)}]
+
+    monkeypatch.setattr(nodes, "planned_teaching_messages", fake_plan)
     # end_session reaches the twin updater — its batched call must be mocked too
     import app.services.twin as twin_svc
 
@@ -23,7 +27,7 @@ def mock_classifier(monkeypatch, reply: str):
     "classified, expected_fragment",
     [
         ("teach", "teach"),  # conversational node echoes the mocked model reply
-        ("assess", "diagnostic quiz"),
+        ("assess", "Start diagnostic"),
         ("branch", "branch"),  # inline answer comes from the mocked model
         ("diagram", "canvas"),  # live node guides to the canvas/image endpoints
         ("revise", "revision"),  # live node: either due list or caught-up message
@@ -78,3 +82,31 @@ async def test_threads_are_isolated_by_thread_id(monkeypatch):
     branch_msgs = [m["content"] for m in branch_state.values["message_history"] if m["role"] == "user"]
     assert main_msgs == ["main lesson"]
     assert branch_msgs == ["branch question"]
+
+
+@pytest.mark.asyncio
+async def test_yes_continues_the_offer_from_a_restored_chat(monkeypatch):
+    offered = "Would you like to work through the self-attention math?"
+    context_seen = {}
+
+    async def fake_plan(context):
+        context_seen.update(context)
+        return None, [{"role": "user", "content": "the plan"}]
+
+    async def fake_model(task, messages):
+        assert task == nodes.Task.teach_concept
+        return "Start with three token vectors and compute their query-key dot products."
+
+    monkeypatch.setattr(nodes, "planned_teaching_messages", fake_plan)
+    monkeypatch.setattr(nodes, "call_model", fake_model)
+    answer = await build_graph().ainvoke(
+        {
+            "user_id": 1,
+            "user_message": "yes!",
+            "client_history": [{"role": "bot", "content": "prior explanation " * 450 + offered}],
+        },
+        config={"configurable": {"thread_id": "restored-chat"}},
+    )
+    assert answer["mode"] == "teach"
+    assert context_seen["conversation"][-1]["content"].endswith(offered)
+    assert "query-key dot products" in answer["response"]

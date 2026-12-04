@@ -6,6 +6,7 @@ import { branchHistory, continueBranch } from "@/lib/api";
 import { mdToHtml } from "@/lib/markdown";
 import type { BranchInfo, Diagram, Simulation } from "@/lib/types";
 import DiagramViewer from "./DiagramViewer";
+import TutorReply, { type ReplyBranch } from "./TutorReply";
 
 export interface PanelItem {
   key: string;
@@ -79,10 +80,12 @@ function BranchCard({
   item,
   onHide,
   onMakeMain,
+  onBranch,
 }: {
   item: PanelItem;
   onHide: () => void;
   onMakeMain?: () => void;
+  onBranch: ReplyBranch;
 }) {
   const branch = item.branch!;
   const [messages, setMessages] = useState<{ role: string; content: string }[]>([
@@ -141,7 +144,6 @@ function BranchCard({
         {messages.map((m, i) => (
           <div
             key={i}
-            className="markdown"
             style={{
               alignSelf: m.role === "user" ? "flex-end" : "flex-start",
               maxWidth: "90%",
@@ -151,8 +153,13 @@ function BranchCard({
               background: m.role === "user" ? "var(--accent-dim)" : "var(--surface-2)",
               color: m.role === "user" ? "var(--accent-strong)" : "var(--ink-2)",
             }}
-            dangerouslySetInnerHTML={{ __html: mdToHtml(m.content) }}
-          />
+          >
+            {m.role === "bot" ? (
+              <TutorReply content={m.content} onBranch={onBranch} />
+            ) : (
+              <div className="markdown" dangerouslySetInnerHTML={{ __html: mdToHtml(m.content) }} />
+            )}
+          </div>
         ))}
         {busy && <div style={{ fontSize: 12, color: "var(--ink-3)" }}>thinking…</div>}
       </div>
@@ -183,6 +190,7 @@ export default function SidePanel({
   onBranchFromDiagram,
   onRegenerateSim,
   onMakeBranchMain,
+  onBranchFromReply,
 }: {
   items: PanelItem[];
   hiddenKeys: Set<string>;
@@ -191,6 +199,7 @@ export default function SidePanel({
   onBranchFromDiagram: (context: string) => void;
   onRegenerateSim: (item: PanelItem) => void;
   onMakeBranchMain: (item: PanelItem) => void;
+  onBranchFromReply: (parent: PanelItem, question: string, quote: string, reply: string) => Promise<void>;
 }) {
   const visible = items.filter((i) => !hiddenKeys.has(i.key));
   const hidden = items.filter((i) => hiddenKeys.has(i.key));
@@ -222,6 +231,7 @@ export default function SidePanel({
                   item={item}
                   onHide={() => onHide(item.key)}
                   onMakeMain={() => onMakeBranchMain(item)}
+                  onBranch={(question, quote, reply) => onBranchFromReply(item, question, quote, reply)}
                 />
               ) : item.kind === "diagram" ? (
                 <CardShell key={item.key} label={`◫ ${item.diagram!.source} image`} tone="var(--series-3)" onHide={() => onHide(item.key)}>

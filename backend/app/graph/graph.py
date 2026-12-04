@@ -20,7 +20,7 @@ def build_graph(checkpointer=None):
     g.add_node("router", nodes.router_node)
     g.add_node("diagnostic", nodes.diagnostic_node)
     g.add_node("teaching", nodes.teaching_node)
-    g.add_node("branch", nodes.branch_node)
+    g.add_node("branch", nodes.teaching_node)
     g.add_node("image", nodes.image_node)
     g.add_node("simulation", nodes.simulation_node)
     g.add_node("misconception", nodes.misconception_node)

@@ -1,19 +1,17 @@
 # Edumind — AI Teaching Operating System
 
-**Not a chatbot.** Edumind continuously models a student's knowledge, teaches
-through a structured pedagogical engine, tracks *why* a student is wrong (not
-just that they are), schedules spaced revision, and evolves a versioned
-**digital twin** of the learner over time. Every AI call is routed through a
-single cost-governing choke point, so the system stays affordable at scale.
+EduMind is an adaptive AI tutor for any subject. It builds a concept map,
+teaches structured lessons, tracks misconceptions, and schedules spaced
+revision. A versioned learner twin carries that evidence across sessions.
 
 Built for the AI for X Hackathon (industry: Education). Full deliverables
-pack (architecture diagrams, workflow maps, demo script) is in
-[docs/HACKATHON_DELIVERABLES.md](docs/HACKATHON_DELIVERABLES.md).
+pack includes the [project guide](docs/EduMind_Project_Guide.pdf),
+[slide deck](EduMind_PPT.pdf), and [demo notes](docs/HACKATHON_DELIVERABLES.md).
 
 ```
-Repo:   https://github.com/OJsri/EduMind-AI
+Repo:   https://github.com/mihirkhanna17/EduMind-AI
 Stack:  Next.js 16 (frontend)  +  FastAPI / LangGraph (backend)  +  Postgres 16 / pgvector (state)
-Models: Poe-hosted (GPT-5-mini, Claude-Sonnet-4.5, Gemini-2.5-Flash), routed by task
+Models: Gemini 3.5 Flash-Lite by default, routed by task
 ```
 
 ---
@@ -47,23 +45,27 @@ A student's journey through Edumind:
 3. **Diagnostic assessment.** Adaptive quiz; MCQs grade deterministically
    (free), short answers are graded by an LLM that names the *reasoning
    error*, not just "wrong." Confidence updates via EWMA.
-4. **Adaptive lessons.** The Teaching Agent designs each lesson's *structure*
-   per concept and learner (not a fixed template), grounds it in the
-   student's own uploaded PDFs/slides via RAG (Postgres full-text search),
-   and streams it block-by-block over SSE.
+4. **Adaptive lessons and chat.** The teaching planner uses the learner's
+   goals, preferences, knowledge, and conversation to choose an approach.
+   The teaching agent writes the lesson or follow-up from that plan.
 5. **Visual-Need Agent.** A dedicated, cached-per-concept agent independently
    decides whether an image, a simulation, both, or neither would help —
    diagrams are auto-fetched (SerpAPI) and inserted inline; simulations
    (p5/matter/d3/three, chosen per concept) run sandboxed in an `iframe
    srcdoc`.
-6. **Branching.** Any side-question — or a cropped region of a diagram — forks
-   the LangGraph checkpoint into a new, independently resumable thread. Deep
-   dives never derail the main lesson.
+6. **Diagrams and branching.** Upload, search for, or generate a diagram.
+   Click a labeled region or drag a crop to ask about the selected area.
+   Open a separate thread from selected text in a lesson or tutor reply, a
+   diagram answer, or a new topic question.
 7. **Revision.** An SM-2 variant (easiness = retention_score) surfaces exactly
    what's decaying — pure logic, zero LLM calls.
 8. **Digital twin.** At session end, one batched call synthesizes a versioned
    cognitive/behavioral profile; the dashboard shows a radar chart, an open
    misconception ledger, and a diff against the previous snapshot.
+9. **Optional course material.** Add PDF, PPT, or PPTX files during onboarding
+   to build the initial map from them, or add material to an existing subject.
+   Grounded lessons include page and slide citations that open the in-app
+   reader. Ask about the whole page, select a passage, or draw a crop.
 
 ## Architecture
 
@@ -92,10 +94,8 @@ cost-governing model router (the scheduler), and a persistent state layer.
 └───────────────────────────────────────────────┬──────────────────────────────────────────────────────┘
                                                   │ every model call declares a Task
 ┌─────────────────────────── Model Router — app/models/router.py (single choke point) ─────────────────┐
-│  classify_intent / generate_quiz / classify_visual  ──► GPT-5-mini        (cheap, hot path)             │
-│  grade_answer / teach_concept / onboard_dynamic /                                                        │
-│  twin_summarize                                     ──► Claude-Sonnet-4.5 (mid, judgment/pedagogy)       │
-│  diagram_segment                                    ──► Gemini-2.5-Flash  (vision, once per image)       │
+│  Intent, assessment, teaching, onboarding, visual tools, and twin summaries                              │
+│  Each declares a Task. The router uses the configured Gemini model.                                       │
 └───────────────────────────────────────────────┬──────────────────────────────────────────────────────┘
                                                   │
 ┌─────────────────────────────── State Layer — Postgres 16 + pgvector (Docker, :5433) ─────────────────┐
@@ -111,14 +111,14 @@ cost-governing model router (the scheduler), and a persistent state layer.
   agent — the same way an OS scheduler dispatches to a process.
 - **Model routing is a hard architectural boundary.** No feature code calls a
   model directly — it declares a `Task`; `app/models/router.py` decides which
-  Poe bot pays. Change one line, the whole system re-routes.
+  Gemini model serves each task.
 - **Persistent state is the product.** The learner model, misconception
   ledger, and versioned twin snapshots live in Postgres — the intelligence is
   in accumulated state, not any single prompt.
   ​- **Branch = process fork.** A side-question forks the LangGraph checkpoint
-  into a new `thread_id`, resumable forever, exactly like forking a process.
+  into a new `thread_id`, with separate history in the live process.
 - **Cache before compute.** Diagram regions/crops, simulations, and
-  cohort-keyed lessons are served from cache before any model is touched.
+  matching material-free lessons can be served from cache.
 
 A full sequence diagram of a single "teach me this" request (state read → RAG
 retrieve → cache check → model call → state write → cache write) is in
@@ -140,8 +140,8 @@ EduMind/
 │   │   │   │                        simulation/misconception/revision/twin_updater
 │   │   │   └── state.py             shared EdumindState
 │   │   ├── models/
-│   │   │   ├── router.py            ★ the cost-control choke point (Task → Poe bot)
-│   │   │   └── tables.py            SQLAlchemy ORM models (14 tables)
+│   │   │   ├── router.py            model gateway (Task → Gemini)
+│   │   │   └── tables.py            SQLAlchemy ORM models
 │   │   ├── services/                 business logic per domain (one file per
 │   │   │                             concern: teaching, assessment, branching,
 │   │   │                             images, simulations, revision, twin,
@@ -153,7 +153,6 @@ EduMind/
 │   ├── tests/                        pytest suite (async, real Postgres)
 │   ├── conftest.py                   Windows event-loop policy for tests
 │   ├── run.py                        ★ backend entry point — use this, not `uvicorn` CLI
-│   ├── probe_bots.py                 checks which Poe bots currently accept API access
 │   └── .env.example
 ├── frontend/
 │   ├── app/                          Next.js App Router pages: /, /onboarding,
@@ -173,7 +172,7 @@ EduMind/
 
 ## Data model
 
-14 tables in Postgres (pgvector extension enabled), created/migrated via
+The tables in Postgres (pgvector extension enabled), created/migrated via
 Alembic:
 
 | Table | Purpose |
@@ -181,9 +180,10 @@ Alembic:
 | `users`, `learner_profiles` | accounts + onboarding preferences |
 | `concepts`, `learner_concept_state` | the concept graph + per-user mastery/confidence/misconceptions |
 | `sessions` | learning session boundaries (drives twin batching) |
-| `lesson_blocks` | streamed lesson content, per concept/cohort |
+| `lesson_blocks` | streamed lesson content, with source references |
 | `branches` | forked side-quest threads (nullable `parent_block_id` + `concept_id` → free-form "new chat" under a topic) |
-| `documents`, `document_chunks` | uploaded PDFs/slides, chunked for RAG (`embedding` column reserved for a future embedding provider — currently NULL, RAG runs on Postgres full-text search since Poe has no embeddings endpoint) |
+| `documents`, `document_chunks` | subject-scoped PDF and PowerPoint excerpts with page or slide provenance, retrieved by Postgres full-text search |
+| `concept_materials` | links topics to the excerpts that support them |
 | `diagrams`, `crop_cache` | fetched/generated/uploaded images, segmented regions, hashed-crop Q&A cache |
 | `simulation_cache` | generated p5/matter/d3/three code, cached per concept+cohort |
 | `twin_snapshots` | versioned digital-twin profiles (for the diff view) |
@@ -191,32 +191,24 @@ Alembic:
 
 ## Model routing (cost control)
 
-Every LLM call in the codebase goes through **one function**,
-[`backend/app/models/router.py`](backend/app/models/router.py) — feature code
-never imports the Poe SDK directly. It declares a `Task` enum value; the
-router maps it to a Poe bot:
+Model calls go through the shared task router. All tasks use
+`GEMINI_MODEL`, which defaults to `gemini-3.5-flash-lite`. Objective grading,
+prerequisite ordering, and review scheduling run locally. [Model router](backend/app/models/router.py)
 
-| Task | Model | Fires |
-|---|---|---|
-| `classify_intent` | GPT-5-mini | every message (hot path → cheapest) |
-| `generate_quiz` | GPT-5-mini | per assessment |
-| `classify_visual` | GPT-5-mini | once per concept, cached forever |
-| `track_misconception` | GPT-5-mini | after teach/assess turns |
-| `grade_answer` | Claude-Sonnet-4.5 | short answers only (MCQs skip it — free) |
-| `teach_concept` | Claude-Sonnet-4.5 | lessons, branches, simulation codegen |
-| `onboard_dynamic` | Claude-Sonnet-4.5 | unknown subjects only, then cached |
-| `twin_summarize` | Claude-Sonnet-4.5 | once per session end, batched |
-| `diagram_segment` | Gemini-2.5-Flash | once per image, cached forever; arbitrary crops hashed and cached separately |
+| Task | When it runs |
+|---|---|
+| `classify_intent` | free-form chat |
+| `plan_teaching` | personalized lesson and follow-up plans |
+| `generate_quiz` and `grade_answer` | question generation and free-text grading |
+| `classify_visual` and `track_misconception` | visual suggestions and reasoning-error checks |
+| `teach_concept` | lessons, chat, branches, and diagram questions |
+| `generate_diagram` and `generate_simulation` | generated schematics and interactive simulations |
+| `onboard_dynamic` | new subjects and course-material roadmaps |
+| `twin_summarize` | the batched learner summary |
+| `diagram_segment` | image region detection and selected crop analysis |
 
-> The spec called for `Claude-Sonnet-5` and `GPT-5.6-Sol`, but both currently
-> reject Poe API access ("This bot does not support API access" — see
-> `probe_bots.py`). The nearest-capable equivalents above are substituted;
-> reverting is a two-line edit to `ROUTES` in `router.py` once Poe enables them.
-
-Long-form generations (lessons, simulations, diagrams) use a
-`<<<section>>>` marker format instead of JSON — unescaped quotes/newlines in
-free-form model text reliably break JSON parsing; short structured outputs
-(quizzes) still use JSON.
+Lessons and simulations use section markers. Generated diagrams use structured
+JSON with an SVG and its labeled regions.
 
 ## API surface
 
@@ -236,7 +228,7 @@ FastAPI routers, one per resource (`backend/app/api/`):
 | `twin` | `POST /{user_id}/snapshot`, `GET /{user_id}`, `GET /{user_id}/history`, `GET /{user_id}/diff` |
 | `sessions` | `GET /`, `POST /start`, `POST /{id}/end` |
 | `profile` | `GET /{user_id}`, `PUT /{user_id}` |
-| `documents` | `POST /roadmap`, `POST /upload`, `GET /search` |
+| `documents` | `GET /` (saved materials), `POST /roadmap`, `POST /upload`, `GET /search` |
 
 Interactive docs at `http://localhost:8000/docs` once the backend is running.
 
@@ -246,7 +238,7 @@ Prerequisites: **Docker Desktop** (running), **Python 3.13**, **Node 20+**.
 
 ```powershell
 # 0. clone & enter
-git clone https://github.com/OJsri/EduMind-AI.git
+git clone https://github.com/mihirkhanna17/EduMind-AI.git
 cd EduMind-AI
 
 # 1. database (Postgres 16 + pgvector, port 5433)
@@ -256,7 +248,7 @@ docker compose up -d postgres
 cd backend
 python -m venv .venv
 .venv\Scripts\pip install -r requirements.txt
-copy .env.example .env        # then edit .env — set POE_API_KEY (see Configuration below)
+copy .env.example .env        # then edit .env — set GEMINI_API_KEY
 .venv\Scripts\alembic upgrade head
 .venv\Scripts\python run.py   # ★ use run.py, NOT `uvicorn` CLI directly
 
@@ -283,7 +275,8 @@ All backend config lives in `backend/.env` (copy from `.env.example`):
 
 | Variable | Required | Purpose |
 |---|---|---|
-| `POE_API_KEY` | **yes** | Poe API key — every model call goes through it |
+| `GEMINI_API_KEY` | **yes** | Gemini API key used for lessons, roadmaps, and other AI features |
+| `GEMINI_MODEL` | optional | defaults to `gemini-3.5-flash-lite` |
 | `DATABASE_URL` | yes (has a working default) | `postgresql+psycopg://edumind:edumind@localhost:5433/edumind` for the Docker Postgres above |
 | `SERPAPI_KEY` | optional | preferred image-search provider (Google Images via SerpAPI, free tier ~100 searches/mo) |
 | `IMAGE_SEARCH_API_KEY` / `IMAGE_SEARCH_CX` | optional | fallback: Google Programmable Search Engine |
@@ -292,6 +285,21 @@ All backend config lives in `backend/.env` (copy from `.env.example`):
 Without any image-search key configured, `/images/fetch` returns 503 —
 everything else (upload, and the model-drawn SVG generation path) still works
 fully.
+
+## Study from course materials
+
+1. Open a subject and select **Study material** in the learning workspace.
+2. Upload one or more PDF, PPT, or PPTX files. Indexed files are saved for the subject.
+3. Select up to 10 saved files and click **Build study roadmap**. You can build another
+   batch to add topics or sources to an existing roadmap.
+4. Open a topic from the results and click **Teach from my materials**. Click the
+   entries under **Course material used** to open the exact page or slide. You
+   can also open the reader from **Profile ? Study material ? Read**.
+
+Each file can be up to 20 MB. The reader can open image-only files, and adding
+a text layer makes them eligible for roadmap generation. Earlier imports can
+show their saved text and let you attach the original file. Apply the latest
+Alembic migration before using the reader.
 
 ## Testing
 
@@ -304,13 +312,6 @@ The suite runs async against a real Postgres instance (via the Docker
 container above) — no mocked DB. `conftest.py` installs the Windows
 selector event-loop policy so tests match production behavior.
 
-To re-check which Poe bots currently accept API access (bots occasionally
-change availability):
-
-```powershell
-.venv\Scripts\python probe_bots.py
-```
-
 ## Deploying to the cloud
 
 Full step-by-step guide (Neon for Postgres, Render for the backend, Vercel or
@@ -320,7 +321,7 @@ Netlify for the frontend — all free tiers) is in
 1. **Neon** → new project → copy the connection string, add `+psycopg` after
    `postgresql` → this is your `DATABASE_URL`.
 2. **Render** → New → Blueprint → point at this repo (reads `render.yaml`) →
-   set `POE_API_KEY`, `SERPAPI_KEY`, `DATABASE_URL`.
+   set `GEMINI_API_KEY`, `SERPAPI_KEY`, `DATABASE_URL`.
 3. **Vercel** (or Netlify, via `netlify.toml`) → import repo, root directory
    `frontend`, set `NEXT_PUBLIC_API_URL` to the Render URL.
 4. Back in Render, set `FRONTEND_ORIGINS` to the deployed frontend URL to
@@ -335,12 +336,8 @@ lessons over SSE for longer than typical serverless time limits allow.
 - **Teaching personas, exam mode, assignment mode, curiosity mode** are
   explicitly out of scope for this MVP — the graph is structured so they can
   land as new LangGraph nodes without touching existing ones.
-- **Embeddings** are not wired up: Poe has no embeddings endpoint, so
-  `document_chunks.embedding` stays NULL and RAG runs on Postgres full-text
-  search. The pgvector column is the seam for a future embedding provider.
-- **Uploaded image files are ephemeral** on serverless/free-tier hosts (local
-  disk resets on redeploy) — web-fetched diagram URLs, regions, lessons, and
-  the twin all persist fine since they live in Postgres.
-- The spec's originally-named `Claude-Sonnet-5` / `GPT-5.6-Sol` Poe bots
-  reject API access as of this writing; `Claude-Sonnet-4.5` /
-  `Gemini-2.5-Flash` are substituted (see [Model routing](#model-routing-cost-control)).
+- **Retrieval** uses Postgres full-text search. The pgvector column is reserved
+  for a future embedding provider.
+- **Diagram files use local disk** and may need to be recreated on hosts whose
+  disks reset during redeploys. Diagram regions, lessons, and the learner twin
+  live in Postgres.
